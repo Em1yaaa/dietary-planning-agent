@@ -1,0 +1,15 @@
+[
+  {"message":"不想吃虾","expected_action":"EXCLUDE_INGREDIENT","expected_scope":"MENU"},
+  {"message":"不要虾","expected_action":"EXCLUDE_INGREDIENT","expected_scope":"MENU"},
+  {"message":"别给我放虾","expected_action":"EXCLUDE_INGREDIENT","expected_scope":"MENU"},
+  {"message":"虾就算了","expected_action":"EXCLUDE_INGREDIENT","expected_scope":"MENU"},
+  {"message":"换一道辣的菜","expected_action":"REPLACE_ONE","expected_scope":"ONE_DISH","replace_count":1},
+  {"message":"给我换一个辣菜","expected_action":"REPLACE_ONE","expected_scope":"ONE_DISH","replace_count":1},
+  {"message":"整体辣一点","expected_action":"INCLUDE_TASTE","expected_scope":"MENU"},
+  {"message":"全部换辣的","expected_action":"REPLAN_ALL","expected_scope":"WHOLE_PLAN"},
+  {"message":"重新来一套","expected_action":"REPLAN_ALL","expected_scope":"WHOLE_PLAN"},
+  {"message":"家常一点","expected_action":"ADD_CONSTRAINT","expected_scope":"MENU"},
+  {"message":"45分钟内","expected_action":"ADD_CONSTRAINT","expected_scope":"MENU"},
+  {"message":"撤销","expected_action":"UNDO","expected_scope":"CONVERSATION"},
+  {"message":"回到上一版","expected_action":"ROLLBACK","expected_scope":"CONVERSATION"}
+]

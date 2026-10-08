@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" role="img" aria-labelledby="title desc">
+  <title id="title">方太膳食默认菜品图</title>
+  <desc id="desc">暖色餐桌上的白瓷餐盘与绿叶图案</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f5efe4"/><stop offset="1" stop-color="#ded3bf"/></linearGradient>
+    <radialGradient id="plate"><stop stop-color="#fffef9"/><stop offset=".78" stop-color="#f6f0e6"/><stop offset=".82" stop-color="#d6c9b6"/><stop offset="1" stop-color="#eee6d9"/></radialGradient>
+  </defs>
+  <rect width="800" height="600" fill="url(#bg)"/>
+  <circle cx="400" cy="300" r="210" fill="url(#plate)"/>
+  <path d="M350 332c27-91 113-116 169-96-12 82-69 142-165 126 48-17 81-45 111-88-44 38-76 50-115 58Z" fill="#2f8068" opacity=".9"/>
+  <path d="M335 385c65-10 115-52 152-112" fill="none" stroke="#b57a37" stroke-width="10" stroke-linecap="round"/>
+  <text x="400" y="525" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="28" fill="#5e5549">真实菜谱 · 安心搭配</text>
+</svg>

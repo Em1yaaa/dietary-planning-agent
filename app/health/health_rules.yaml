@@ -1,0 +1,24 @@
+high_blood_pressure:
+  aliases: [高血压]
+  level: CAUTION
+  constraints: [low_sodium_preferred, high_sodium_penalty]
+high_blood_sugar:
+  aliases: [高血糖]
+  level: CAUTION
+  constraints: [low_added_sugar_preferred, high_added_sugar_penalty]
+high_uric_acid:
+  aliases: [高尿酸]
+  level: CAUTION
+  constraints: [low_purine_preferred, alcohol_penalty]
+pregnant:
+  aliases: [孕妇]
+  level: CAUTION
+  constraints: [balanced_nutrition_preferred]
+preconception:
+  aliases: [备孕]
+  level: SOFT
+  constraints: [balanced_nutrition_preferred]
+lactation:
+  aliases: [哺乳期]
+  level: CAUTION
+  constraints: [balanced_nutrition_preferred]

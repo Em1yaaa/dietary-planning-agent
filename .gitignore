@@ -1,0 +1,14 @@
+.env
+.env.local
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/processed/
+data/indexes/
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+.runtime/
+dist/
