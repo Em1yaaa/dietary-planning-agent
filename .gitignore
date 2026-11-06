@@ -1,14 +1,44 @@
+# ---------- 密钥与本地配置 ----------
 .env
 .env.local
+.env.*.local
+
+# ---------- Python ----------
 .venv/
+venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-data/processed/
-data/indexes/
+build/
+dist/
+
+# ---------- 前端 ----------
 frontend/node_modules/
 frontend/dist/
 frontend/build/
+node_modules/
+
+# ---------- 运行时产物 ----------
 .runtime/
-dist/
+tmp/
+.tmp-reporting-*/
+output/
+*.log
+
+# ---------- 数据库与索引（体积大 / 含业务数据） ----------
+data/processed/
+data/indexes/
+data/health_reports/
+data/*.db
+*.db-journal
+*.sqlite3
+
+# ---------- 大型压缩包与安装包 ----------
+*.zip
+*.7z
+*.rar
+*.exe
+*.msi
