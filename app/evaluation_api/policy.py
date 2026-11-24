@@ -4,7 +4,7 @@ import copy
 from typing import Any, ClassVar
 
 from app.conversation import ConversationState
-from app.conversation.nutrition import QualitativeNutritionEvaluator
+from app.conversation.nutrition import QualitativeNutritionEvaluator, is_primary_staple
 from app.conversation.validation import ConstraintViolation, CurrentMenuValidator
 from app.core import Recipe
 
@@ -33,17 +33,10 @@ class EvaluationNutritionEvaluator(QualitativeNutritionEvaluator):
         else:
             classified["PROTEIN"] = meaningful_protein
         names = [item.canonical_name or item.raw_name for item in recipe.ingredients]
-        from app.recommendation import RecommendationEligibilityPolicy
-        named_staple = any(term in recipe.name for term in self.staple_name_terms) or recipe.name.endswith("饭") or (
-            recipe.name.endswith("包") and any(term in recipe.ingredients_raw for term in self.flour_terms))
-        if named_staple and "STAPLE" not in classified:
-            classified["STAPLE"] = ["菜名：" + recipe.name]
-        if "粉丝" in recipe.name and not RecommendationEligibilityPolicy.is_noodle(recipe):
-            named_staple = False
-        leading_staple = bool(names and any(term in names[0] for term in self.staple_ingredient_terms)
-                             and not any(term in names[0] for term in self.staple_ingredient_exceptions))
-        if "STAPLE" in classified and not (named_staple or leading_staple):
+        if not is_primary_staple(recipe):
             classified.pop("STAPLE", None)
+        elif "STAPLE" not in classified:
+            classified["STAPLE"] = ["菜名/主料：" + recipe.name]
         pastry = any(term in recipe.name for term in ("饼", "麻薯", "面包", "吐司", "蛋糕")) or (
             recipe.name.endswith("包") and "包子" not in recipe.name)
         if pastry and meaningful_protein and all(any(term in value for term in (
@@ -147,6 +140,9 @@ class QualitativeDietPolicy:
     sugar_terms = ("糖浆", "蜂蜜", "炼乳", "白砂糖", "细砂糖", "冰糖", "白糖", "红糖", "果酱")
     salt_terms = ("咸肉", "腊肉", "培根", "火腿", "香肠", "咸菜", "榨菜", "泡菜", "咸蛋", "腌肉", "叉烧")
     coarse_terms = ("燕麦", "糙米", "荞麦", "全麦", "藜麦", "杂粮", "黑米", "黄豆", "红豆", "鹰嘴豆")
+    # 低GI证据的口径比"全谷杂豆"宽：小米、薏米、玉米、薯类也是控糖人群实际会吃的低GI主食，
+    # 只看全谷杂豆会把"小米粥""玉米""山药"统统判成高GI，一餐饭永远配不出来。
+    low_gi_terms = coarse_terms + ("小米", "薏米", "大麦", "高粱", "绿豆", "玉米", "紫薯", "红薯", "山药", "芋头")
     food_group_choices: ClassVar[dict[str, tuple[str, ...]]] = {
         "全谷杂豆": coarse_terms, "全谷物": coarse_terms[:7], "全谷": coarse_terms[:7],
         "杂粮": coarse_terms[:7], "粗粮": coarse_terms[:7],
@@ -180,7 +176,9 @@ class QualitativeDietPolicy:
         sugar = [term for term in self.sugar_terms if term in ingredients]
         salt = [term for term in self.salt_terms if term in ingredients or term in recipe.name]
         classified = self.nutrition.classify_recipe(recipe)
-        coarse = [term for term in self.coarse_terms if term in ingredients]
+        # 菜名本身就是证据：题库里"杂粮粥""小米南瓜粥"的配料表常写成"大米"，只看配料会漏判。
+        coarse_pool = ingredients + "|" + recipe.name
+        coarse = [term for term in self.low_gi_terms if term in coarse_pool]
         result = {"categories": sorted(classified), "category_evidence": classified,
                 "protein_sources": classified.get("PROTEIN", []), "high_fat_evidence": fat + fried,
                 "added_sugar_evidence": sugar, "salty_processed_evidence": salt,

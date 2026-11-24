@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.conversation.intent import ConversationIntent, IntentAction
+from app.conversation.ontology import FoodCategoryOntology
 from app.core import Recipe
 
 
@@ -65,6 +66,7 @@ class ConversationResponseFormatter:
                 "BUN": "包子", "DUMPLING": "饺子", "SOUP": "汤", "NOODLE": "面条",
                 "SEAFOOD_DISH": "海鲜", "CHICKEN_DISH": "鸡肉菜", "BEEF_DISH": "牛肉菜",
                 "PORK_DISH": "猪肉菜", "DESSERT": "甜品",
+                **FoodCategoryOntology.labels,
             }
             names = "、".join(labels.get(value, value) for value in intent.exclude_categories)
             if removed and added:

@@ -105,10 +105,10 @@ class QwenProvider(OpenAICompatibleProvider):
         load_local_env()
         self.base_url = os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
         self.api_key = os.getenv("DASHSCOPE_API_KEY", "")
-        self.model = os.getenv("QWEN_MODEL", "qwen3.7-plus")
+        self.model = os.getenv("QWEN_MODEL", "qwen3.8-27b")
         self.intent_model = os.getenv("QWEN_INTENT_MODEL", self.model)
         self.reply_model = os.getenv("QWEN_REPLY_MODEL", self.model)
-        self.fallback_model = os.getenv("QWEN_FALLBACK_MODEL", "qwen3.7-flash-2026-07-15").strip()
+        self.fallback_model = os.getenv("QWEN_FALLBACK_MODEL", "qwen3.8-flash").strip()
         self.failover_cooldown = max(0, int(os.getenv("QWEN_FAILOVER_COOLDOWN_SECONDS", "600")))
         self._model_cooldowns: dict[str, float] = {}
         self._model_lock = threading.Lock()

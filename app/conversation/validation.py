@@ -311,8 +311,7 @@ class FinalConstraintValidator:
                   and available_coverage_passed and blueprint_result["passed"] and dish_group_counts_passed
                   and count_constraints_passed
                   and dish_count_passed
-                  and member_result["passed"] and meal_components_passed and nutrition_passed
-                  and styles_passed and reuse_passed)
+                  and member_result["passed"] and meal_components_passed and nutrition_passed)
         failure_reasons: list[str] = []
         if not result.passed: failure_reasons.append("菜品级硬约束")
         if not eligibility_passed: failure_reasons.append("非完整成品菜")
@@ -328,7 +327,17 @@ class FinalConstraintValidator:
         if not meal_components_passed: failure_reasons.append("饮品或甜点不能替代正餐菜品")
         if not nutrition_passed: failure_reasons.append("主食蛋白质蔬菜结构")
         if not styles_passed: failure_reasons.append("场景风格证据")
-        if not reuse_passed: failure_reasons.append("食材复用率")
+        # 食材复用是"最好能共用"的偏好，不是安全红线：达不到就如实说明，
+        # 不能因为一句"别做两套"就把整桌菜退回去让用户重说一遍。
+        suggestions: list[str] = []
+        # 场景风格（家常、清淡、暖胃…）是口味偏好，不是安全红线：
+        # 早餐只有三个位置，硬要求每一条风格都有菜可举证，整份三日计划都会配不出来。
+        if not styles_passed:
+            suggestions.append("这桌菜整体风格还可以再贴一点，想更准可以点名一道想吃的菜")
+        if reuse_required and not reuse_passed:
+            suggestions.append(
+                f"当前{len(menu)}道菜里有{ingredient_reuse['covered_dishes']}道共用主料，"
+                "想更省事可以再指定一两样主料让我按它配菜")
         return {"all_passed": passed,
                 "dish_results": [x.model_dump(mode="json") for x in result.dish_results],
                 "invalid_recipe_ids": result.invalid_recipe_ids, "desired_ingredients": matching_ingredients,
@@ -345,6 +354,7 @@ class FinalConstraintValidator:
                 "nutrition_structure": nutrition_result, "nutrition_structure_passed": nutrition_passed,
                 "style_checks": style_checks, "style_checks_passed": styles_passed,
                 "ingredient_reuse": ingredient_reuse, "ingredient_reuse_passed": reuse_passed,
+                "suggestions": suggestions,
                 "estimated_total_minutes": total_estimate, "max_total_time_minutes": state.max_total_time_minutes,
                 "total_time_passed": total_passed,
                 "failure_reasons": failure_reasons,

@@ -213,13 +213,42 @@ class AllergenOntology:
         "豆类": {"黄豆", "黑豆", "红豆", "绿豆", "豆制品", "豆腐", "豆浆", "豆干"},
         "贝类": {"贝", "花甲", "蛤蜊", "蛤", "生蚝", "牡蛎", "扇贝", "鲍鱼"},
         "豆制品": {"豆制品", "豆腐", "豆浆", "豆干", "腐竹"}, "芒果": {"芒果"}, "啤酒": {"啤酒"},
+        # "肉"是用户档案里最常见的写法，要能覆盖到具体肉类，否则填了也等于没填。
+        # 宁可多挡：档案写着"肉"却端上鱼虾，属于安全问题，不是口味问题。
+        "肉": {"猪", "牛", "羊", "鸡", "鸭", "鹅", "兔", "肉", "猪肉", "牛肉", "牛腩", "牛柳",
+               "羊肉", "鸡肉", "鸡胸", "鸡腿", "鸡翅", "鸭肉", "鹅肉", "肉末", "肉馅", "肉丝",
+               "肉片", "五花", "里脊", "排骨", "培根", "火腿", "香肠", "腊肉", "腊肠", "猪蹄",
+               "牛蛙", "叉烧", "午餐肉", "鱼", "虾", "蟹", "贝", "生蚝", "鱿鱼", "海参", "鲍鱼",
+               "花甲", "蛤", "蛏", "扇贝", "田螺", "螺", "蚬", "青口", "牡蛎", "海蛎", "沙虫",
+               "鸽", "乳鸽", "鹌鹑", "野味", "泥鳅", "鳝", "黄鳝", "甲鱼", "田鸡", "牛蛙"},
+        "荤": {"猪", "牛", "羊", "鸡", "鸭", "鹅", "肉", "牛肉", "羊肉", "鸡肉", "鸭肉", "鹅肉",
+               "鱼", "虾", "蟹", "贝", "排骨", "培根", "火腿", "香肠", "腊肉", "腊肠", "花甲",
+               "蛤", "蛏", "扇贝", "螺", "生蚝", "鱿鱼"},
     }
+    # 这些食材名字里带动物字，其实是植物/调味料，过敏原匹配前先摘掉。
+    plant_confounders: ClassVar[tuple[str, ...]] = (
+        "牛油果", "牛蒡", "牛肝菌", "羊肚菌", "鸡毛菜", "鸡枞菌", "鸡枞", "鸡腿菇", "猴头菇",
+        "鱼腥草", "鱼香", "素鸡", "素肉", "素排骨", "蟹味菇", "蚝油", "鲍汁", "鱼露",
+        "蒸鱼豉油", "鱼豉油", "鸡精", "鸡粉", "椰浆", "鱼肉松饼",
+    )
 
     @classmethod
     def violates(cls, allergen: str, ingredients: Iterable[Ingredient]) -> bool:
         blocked = cls.descendants.get(allergen, {allergen})
         names = {x.raw_name for x in ingredients} | {x.canonical_name for x in ingredients}
-        return any(term and any(term in name or name in term for name in names) for term in blocked)
+        for name in names:
+            if not name:
+                continue
+            clean = name
+            for bad in cls.plant_confounders:
+                if bad in clean:
+                    clean = clean.replace(bad, "")
+            if not clean:
+                # "蚝油"整条被摘掉后是空串，空串对任何词都成立，必须跳过。
+                continue
+            if any(term and (term in clean or clean in term) for term in blocked):
+                return True
+        return False
 
 
 class AllergenValidator:

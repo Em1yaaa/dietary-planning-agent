@@ -1330,6 +1330,9 @@ function ResultPanel({
               <div className="validation">
                 <span>硬约束 ✓</span>
                 <span>真实性 ✓</span>
+                {data.menu_structure?.summary && (
+                  <span>{asText(data.menu_structure.summary)}</span>
+                )}
                 {group && (
                   <span>{Number(data.participant_count) || 0} 人规模 ✓</span>
                 )}
@@ -1364,6 +1367,9 @@ function DishCard({ dish, index }: { dish: any; index: number }) {
       <h3>{asText(dish.name, "未命名菜品")}</h3>
       <p>{joinText(dish.ingredients)}</p>
       <div className="dish-meta">
+        {dish.course_label && (
+          <span className="course-tag">{asText(dish.course_label)}</span>
+        )}
         <span>
           <Clock3 /> {Number(dish.estimated_minutes) || 0} 分钟
         </span>

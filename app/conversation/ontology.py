@@ -39,6 +39,7 @@ class FoodCategoryOntology:
         "PORK_DISH": "猪肉菜",
         "EGG_DISH": "蛋类菜",
         "SOY_DISH": "豆制品菜",
+        "DAIRY_DISH": "奶制品菜",
         "SPICY_DISH": "辣菜",
     }
     aliases: ClassVar[dict[str, tuple[str, ...]]] = {
@@ -53,15 +54,18 @@ class FoodCategoryOntology:
         "COLD_DISH": ("凉菜", "冷菜"),
         "HOT_DISH": ("热菜",),
         "STAPLE": ("主食",),
-        "MEAT_DISH": ("荤菜", "肉菜"),
-        "VEGETABLE_DISH": ("素菜", "蔬菜菜"),
+        # "不吃肉/不吃蛋/不吃豆制品/不喝奶"是真实用户最常说的忌口，
+        # 只说"荤菜""蛋类菜"这种书面词，规则永远识别不到。
+        "MEAT_DISH": ("荤菜", "肉菜", "肉", "肉类", "荤腥"),
+        "VEGETABLE_DISH": ("素菜", "蔬菜菜", "素的"),
         "SEAFOOD_DISH": ("海鲜", "海鲜菜"),
         "FISH_DISH": ("鱼类菜", "鱼菜"),
         "CHICKEN_DISH": ("鸡肉菜",),
         "BEEF_DISH": ("牛肉菜",),
         "PORK_DISH": ("猪肉菜",),
-        "EGG_DISH": ("蛋类菜", "鸡蛋菜"),
-        "SOY_DISH": ("豆制品菜", "豆腐菜"),
+        "EGG_DISH": ("蛋类菜", "鸡蛋菜", "蛋", "蛋类"),
+        "SOY_DISH": ("豆制品菜", "豆腐菜", "豆制品", "豆类", "大豆"),
+        "DAIRY_DISH": ("奶制品菜", "奶制品", "乳制品", "奶", "牛奶", "乳"),
         "SPICY_DISH": ("辣菜", "辣的菜"),
     }
     parents: ClassVar[dict[str, tuple[str, ...]]] = {
@@ -76,7 +80,6 @@ class FoodCategoryOntology:
         "CHICKEN_DISH": ("MEAT_DISH",),
         "BEEF_DISH": ("MEAT_DISH",),
         "PORK_DISH": ("MEAT_DISH",),
-        "EGG_DISH": ("MEAT_DISH",),
     }
     form_terms: ClassVar[dict[str, tuple[str, ...]]] = {
         "BUN": ("包子",),
@@ -97,7 +100,46 @@ class FoodCategoryOntology:
         "PORK_DISH": ("猪肉", "五花肉", "肉糜", "排骨", "猪蹄"),
         "EGG_DISH": ("鸡蛋", "鸭蛋", "鹌鹑蛋", "蛋液"),
         "SOY_DISH": ("豆腐", "豆皮", "腐竹", "香干", "豆干"),
+        "DAIRY_DISH": ("牛奶", "芝士", "奶酪", "奶油", "黄油", "炼乳", "酸奶", "马苏里拉", "起司"),
     }
+    # 蛋和奶不算"肉"：蛋奶素的人照样吃，不能因为"不吃肉"就把水煮蛋也划掉。
+    non_meat_categories: ClassVar[frozenset[str]] = frozenset({"SOY_DISH", "EGG_DISH", "DAIRY_DISH"})
+    # 题库配料写的是"牛肋条""猪小排""鸡腿肉"，不是规范的"牛肉/猪肉"，
+    # 只认规范词会导致一整桌荤菜被判成素菜，所以按动物词根识别。
+    meat_terms: ClassVar[tuple[str, ...]] = (
+        "猪", "牛", "羊", "鸡", "鸭", "鹅", "鸽", "兔", "肉", "排骨", "肋排", "小排", "里脊",
+        "五花", "肘", "蹄", "龙骨", "腔骨", "培根", "火腿", "香肠", "腊肠", "腊肉",
+        "鱼", "虾", "蟹", "贝", "蛤", "鱿鱼", "海参", "鲍", "蛏", "扇贝", "田螺", "牛蛙", "蛙",
+        "龙虾", "小青龙", "青龙", "沙虫", "鳝", "泥鳅", "海螺", "蚝",
+        "花甲", "蛤蜊", "文蛤", "青口", "蚬", "海肠", "皮皮虾", "基围虾", "鳕鱼", "三文鱼",
+        "油渣", "肉渣", "荤油",
+        # 只写物种名、不带"鱼/虾"字的菜：清蒸东星斑、大连鲍、瑶柱、干贝。
+        "东星斑", "石斑", "瑶柱", "干贝", "淡菜", "南日鲍", "大连鲍", "多宝鱼", "龙利鱼",
+        # 只有俗称、不带"猪/牛"字的内脏与熟食（肥肠、凤爪、叉烧）。
+        "凤爪", "鸡爪", "鸭掌", "肥肠", "大肠", "毛肚", "猪肚", "牛肚", "腰花", "猪腰",
+        "猪耳", "猪舌", "牛舌", "猪血", "鸭血", "叉烧", "掌中宝", "鸡胗", "鸭胗", "肉松",
+        # 燕窝、花胶、鱼翅是动物制品，素食和"不吃肉"都要挡掉。
+        "燕窝", "官燕", "花胶", "鱼翅", "鱼肚", "海参花",
+        # 与菜品画像（app/planner/dish_profile.py）里的荤词保持同一口径：
+        # 两边口径不一致时，会出现"画像算出荤主菜、本体却不认账"，素食用户照样被端上荤菜。
+        "章鱼", "墨鱼", "贝类", "午餐肉", "鸡胸", "鸡腿", "鸡翅", "鸭腿", "猪蹄", "肚",
+        "猪肝", "鸡肝", "牛腩", "瘦肉", "狮子头", "肉末", "肉馅", "鱼滑", "虾滑", "鸭脖",
+        "仔鸡", "牛百叶", "波龙", "蟹柳", "鱼丸", "牛肉丸", "鲽鱼", "巴沙鱼", "海蛎", "蛎",
+        "牡蛎", "毛蚶", "血蛤", "海瓜子", "螺", "鹌鹑蛋", "鸽",
+    )
+    # 这些词里带动物字，但不是肉：牛油果、鱼香肉丝的做法名、素鸡、蚝油、鸡精……
+    word_confounders: ClassVar[tuple[str, ...]] = (
+        "牛油果", "鱼香", "蟹味菇", "蚝油", "鲍汁", "鸡精", "鸡粉", "素鸡", "素肉",
+        "素排骨", "鱼腥草", "蒸鱼豉油", "鱼豉油", "鱼露",
+        # 名字里带动物字、其实是菌菇和青菜的常见食材。
+        "鸡毛菜", "牛肝菌", "羊肚菌", "鸡枞", "鸡腿菇", "猴头菇",
+    )
+    # 蛋奶本身是独立类目，判"是不是肉"的时候要摘掉，否则水煮蛋会被算成荤菜。
+    dairy_egg_terms: ClassVar[tuple[str, ...]] = (
+        "牛奶", "奶油", "羊奶", "奶酪", "芝士",
+        "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "蛋清", "蛋黄", "蛋液",
+    )
+    meat_exclusions: ClassVar[tuple[str, ...]] = word_confounders + dairy_egg_terms + ("猪油", "鸡油", "牛油")
     vegetable_terms: ClassVar[tuple[str, ...]] = (
         "白菜", "青菜", "菠菜", "芹菜", "莴笋", "冬瓜", "南瓜", "黄瓜", "萝卜",
         "茄子", "西兰花", "豆角", "生菜", "香菇", "木耳", "土豆", "番茄",
@@ -186,14 +228,27 @@ class FoodCategoryOntology:
             hits = [term for term in terms if term in name]
             if hits:
                 add(category, "RECIPE_NAME", 1.0, hits)
+        # 菜名也是证据："鲜虾火腿披萨"的配料表被截断时，只看配料会漏掉虾和火腿。
+        clean_text = name + "、" + ingredient_text
+        for term in self.word_confounders:
+            clean_text = clean_text.replace(term, "")
         for category, terms in self.ingredient_terms.items():
-            hits = [term for term in terms if term in ingredient_text]
+            hits = [term for term in terms if term in clean_text]
             if hits:
                 add(category, "CORE_INGREDIENT", .98, hits)
+        # 按动物词根再判一遍：配料写"牛肋条""猪小排"时，规范词表是抓不到的。
+        meat_text = clean_text
+        for term in self.dairy_egg_terms + ("猪油", "鸡油", "牛油"):
+            meat_text = meat_text.replace(term, "")
+        meat_hits = [term for term in self.meat_terms if term in meat_text]
+        if meat_hits:
+            add("MEAT_DISH", "ANIMAL_INGREDIENT", .96, meat_hits)
         animal_categories = {
-            category for category in self.ingredient_terms if category != "SOY_DISH"
-            and category in result
+            category for category in self.ingredient_terms
+            if category not in self.non_meat_categories and category in result
         }
+        if meat_hits:
+            animal_categories.add("MEAT_DISH")
         vegetable_hits = [term for term in self.vegetable_terms if term in ingredient_text]
         if vegetable_hits and not animal_categories:
             add("VEGETABLE_DISH", "CORE_INGREDIENT", .92, vegetable_hits)

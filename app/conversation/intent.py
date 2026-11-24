@@ -9,8 +9,12 @@ from pydantic import BaseModel, Field
 from app.conversation.dish_groups import infer_referenced_dish_group
 from app.conversation.ontology import FoodCategoryOntology
 
-MEAL_TYPE_ALIASES: dict[str, str] = {
-    "BREAKFAST": "早餐", "早餐": "早餐", "早饭": "早餐",
+# 这些别名指向的是"具体某样食材"，不是"整个类目"。用户说"不吃鸡蛋"时只该排除鸡蛋。
+CONCRETE_INGREDIENT_ALIASES: frozenset[str] = frozenset({
+    "鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋",
+    "牛奶", "豆腐", "豆浆", "豆干", "腐竹", "虾", "虾仁", "鱼",
+})
+MEAL_TYPE_ALIASES: dict[str, str] = {    "BREAKFAST": "早餐", "早餐": "早餐", "早饭": "早餐",
     "LUNCH": "午餐", "午餐": "午餐", "午饭": "午餐", "中午": "午餐",
     "DINNER": "晚餐", "晚餐": "晚餐", "晚饭": "晚餐", "今晚": "晚餐",
     "SNACK": "夜宵", "LATE_NIGHT": "夜宵", "夜宵": "夜宵", "宵夜": "夜宵",
@@ -179,7 +183,8 @@ class SemanticPreferenceResolver:
         "简单": "LOW_COMPLEXITY", "别太难做": "LOW_COMPLEXITY", "不要太麻烦": "LOW_COMPLEXITY",
         "太麻烦": "LOW_COMPLEXITY", "家常": "HOME_STYLE", "清爽": "LIGHT_FRESH",
         "适合夏天": "SUMMER_FRIENDLY", "暖胃": "WARM_STOMACH", "不抢味": "MILD_SIDE_DISH",
-        "别太抢味": "MILD_SIDE_DISH", "味道别太重": "MILD_SIDE_DISH", "清淡小菜": "MILD_SIDE_DISH",
+        "别太抢味": "MILD_SIDE_DISH", "不太抢味": "MILD_SIDE_DISH", "别抢味": "MILD_SIDE_DISH",
+        "味道别太重": "MILD_SIDE_DISH", "清淡小菜": "MILD_SIDE_DISH",
         "仪式感": "PRESENTABLE", "正式": "PRESENTABLE", "热乎": "HOT_SERVING",
         "减脂": "FAT_LOSS", "营养均衡": "BALANCED", "牙口不好": "SOFT_TEXTURE",
         "没什么精神": "BLOOD_QI_SUPPORT", "补气血": "BLOOD_QI_SUPPORT", "带去公司": "PACKABLE",
@@ -307,11 +312,37 @@ class ConversationIntentParser:
             base.confidence = .99
             return base
         if category_mentions and re.search(r"不想吃|不吃|不要|别吃|别给|就算了|换掉所有|全部换掉", text):
-            categories = [category for category, _ in category_mentions]
+            # 否定只在同一句里生效："四菜一汤……小孩不吃辣"不是在说"不要汤"。
+            # 之前按整句判断，谁提一句"不吃辣"，整桌连汤都被排除了。
+            categories: list[str] = []
+            concrete: list[str] = []
+            segments = [segment for segment in re.split(r"[，。！？；,.!?;]+", text) if segment]
+            for segment in segments:
+                if not re.search(r"不想吃|不吃|不要|别吃|别给|算了|换掉|全部换掉|忌|戒", segment):
+                    continue
+                # "不吃鸡蛋"说的是那一样食材，不是"所有蛋类菜"：只排除食材，
+                # 否则连蛋挞、蛋花汤都会被一并清掉。别名"蛋"落在具体食材词里时，
+                # 以具体食材为准。
+                hits = [word for word in CONCRETE_INGREDIENT_ALIASES if word in segment]
+                for category, alias in category_mentions:
+                    if alias not in segment:
+                        continue
+                    if any(alias in word for word in hits):
+                        concrete.extend(word for word in hits if alias in word)
+                    else:
+                        categories.append(category)
+            categories = list(dict.fromkeys(categories))
+            concrete = list(dict.fromkeys(concrete))
+            if not categories and not concrete:
+                return self._parse_constraints(text, has_plan)
             base = self._parse_constraints(text, has_plan)
-            base.action = IntentAction.ADD_CONSTRAINT
             base.target_scope = TargetScope.MATCHING_DISHES
             base.exclude_categories = categories
+            if concrete:
+                base.exclude_ingredients = list(dict.fromkeys([*base.exclude_ingredients, *concrete]))
+                base.action = IntentAction.EXCLUDE_INGREDIENT
+            else:
+                base.action = IntentAction.ADD_CONSTRAINT
             base.confidence = .99
             return base
         return self._parse_constraints(text, has_plan)
@@ -380,6 +411,12 @@ class ConversationIntentParser:
         include = [value for value in include if value not in exclude]
         exclude_tastes = ["辣"] if re.search(r"不想吃辣|不要辣|不辣|别.*辣|一点辣(?:味)?都(?:不想碰|不要)|不太能吃辣", text) else []
         include_tastes = ["辣"] if re.search(r"想吃辣|可以吃辣|稍微.*辣|整体.*辣", text) and not exclude_tastes else []
+        # 素食是"整类排除"而不是某一种食材：用户说"我是素食"却端上蹄花汤，是最典型的翻车。
+        vegetarian_categories: list[str] = []
+        if re.search(r"纯素|全素|严格素|净素|vegan", text, re.IGNORECASE):
+            vegetarian_categories = ["MEAT_DISH", "SEAFOOD_DISH", "EGG_DISH", "DAIRY_DISH"]
+        elif re.search(r"素食|吃素|吃斋|不沾荤|不吃荤|只吃素|素的就行", text):
+            vegetarian_categories = ["MEAT_DISH", "SEAFOOD_DISH"]
         sweetness = "LOW_OR_MODERATE" if re.search(
             r"(?:别|不要|不想吃|不想要|不能).*?(?:太甜|甜腻)|甜度.*(?:低|少)|少甜|低糖|不过甜", text
         ) else None
@@ -392,7 +429,8 @@ class ConversationIntentParser:
         dish_time = time_value if time_value is not None and not total_time else None
         meal = self._meal(text)
         styles = self.semantic.resolve(text)
-        health = [x for x in ("补气血", "养胃", "减脂", "控糖", "降压") if x in text]
+        health = [x for x in ("补气血", "养胃", "减脂", "控糖", "降压", "降尿酸",
+                              "高蛋白", "低脂", "低盐", "增肌") if x in text]
         if "没什么精神" in text and "补气血" not in health: health.append("补气血")
         people = self._people(text)
         spicy_member = bool(re.search(r"(?:一个人|一位|有人|一个).*?(?:想吃辣|爱吃辣|能吃辣)", text))
@@ -433,7 +471,7 @@ class ConversationIntentParser:
         if "面" in text: dish_types.append("NOODLE")
         if "汤" in text: dish_types.append("SOUP")
         if re.search(r"小菜|配菜|配一(?:道|个)", text): dish_types.append("SIDE_DISH")
-        menu_blueprint, dish_count = self._menu_blueprint(text, dish_types)
+        menu_blueprint, dish_count = self._menu_blueprint(text, dish_types, has_plan)
         choice_groups = self._choice_groups(text, self._ingredients(text))
         choice_values = {value for group in choice_groups for value in group.get("values", [])}
         if choice_values:
@@ -460,10 +498,13 @@ class ConversationIntentParser:
             people_count=people, member_constraints=member_constraints, semantic_preferences=styles, patches=patches,
             participant_contexts=participant_contexts,
             ingredient_policy=ingredient_policy, choice_groups=choice_groups, menu_blueprint=menu_blueprint,
-            confidence=.95 if any((patches, meal, styles, health, people, dish_types, available)) else .65,
+            exclude_categories=vegetarian_categories,
+            confidence=.95 if any((patches, meal, styles, health, people, dish_types, available,
+                                   vegetarian_categories)) else .65,
         )
 
-    def _menu_blueprint(self, text: str, dish_types: list[str]) -> tuple[dict[str, int], int | None]:
+    def _menu_blueprint(self, text: str, dish_types: list[str],
+                        has_plan: bool = False) -> tuple[dict[str, int], int | None]:
         blueprint: dict[str, int] = {}
         dish_count: int | None = None
         compact = re.sub(r"\s+", "", text)
@@ -481,6 +522,11 @@ class ConversationIntentParser:
         elif "NOODLE" in dish_types and "SIDE_DISH" in dish_types:
             blueprint = {"NOODLE": 1, "SIDE_DISH": 1}
             dish_count = 2
+        elif has_plan and "SOUP" in dish_types and re.search(
+                r"(?:再加|再来|再添|加上|加|来|添|补|配)(?:一|两|个|碗|道|份)?(?:碗|道|份|个)?(?:热)?(?:汤|羹)", compact):
+            # "再加一碗汤"是在已有的桌上添一道，汤碗本身要占一个新的位子，
+            # 不能把用户上一轮定好的面或者小菜顶掉。
+            blueprint = {"SOUP": 1}
         if dish_count is None:
             count_match = re.search(r"([一二两三四五六七八九十\d]+)(?:道|个|样)(?:菜|就够|即可|足够)", compact)
             if count_match:

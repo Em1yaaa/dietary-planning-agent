@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import time
 from typing import Any, ClassVar
 
@@ -19,6 +20,8 @@ from app.evaluation_api.policy import (
 )
 from app.evaluation_api.store import EvaluationSessionStore
 from app.llm import LLMParseResult, LLMProvider, LLMRequiredError, LocalRuleFallbackProvider
+from app.planner.dish_profile import COURSE_LABELS, DishProfileBook
+from app.planner.structure import DINNER_FORBIDDEN_COURSES, dish_target
 from app.recommendation import RecommendationEligibilityPolicy, SingleMealRecommendationService
 
 
@@ -75,7 +78,12 @@ class EvaluationConversationService(ConversationAgentService):
                 value[field] = category_labels.get(str(value.get(field, "")).upper(), value.get(field, ""))
         local.include_ingredients = local.exclude_ingredients = []
         local.include_tastes = local.exclude_tastes = []
-        local.exclude_categories = local.allow_categories = []
+        # "我不吃肉、蛋、奶和豆制品"这类整类忌口，本地是按"不吃＋类目词"精确识别的，
+        # 语义解析只会拆成几个食材词（肉/蛋/奶），拿不到"整类"语义，所以必须保留。
+        # 只有模糊的整句否定才交给语义层。
+        if not re.search(r"不吃|不想吃|不要吃|别吃|不碰|忌口|戒掉|戒了"
+                         r"|素食|吃素|吃斋|纯素|全素|净素|不沾荤|不吃荤", message):
+            local.exclude_categories = local.allow_categories = []
         local.spiciness_level = None
         local.patches = [patch for patch in local.patches if patch.type not in {"INGREDIENT", "TASTE"}]
         merged = super()._merge_semantic_intent(local, parsed, current_menu, has_plan, message)
@@ -169,6 +177,22 @@ class EvaluationConversationService(ConversationAgentService):
             predicates.append(lambda recipe: not self.current_validator.spicy.evaluate(recipe)[0])
         if "MEMBER_NO_SPICY" in state.member_constraints:
             predicates.append(lambda recipe: self.current_validator.spicy.evaluate(recipe)[0])
+        # 一桌菜缺主食时，替换任何一个位置都修不好，必须让主食本身进入候选。
+        # 但候选必须守住"这几天已经上过的菜"，否则修复会把它重新塞回来。
+        meal = state.meal_type
+        excluded_ids = set(state.rejected_recipe_ids)
+        probe_ids = {recipe.recipe_id for recipe in probes}
+        extra_staples = 0
+        for recipe in self.book.staples:
+            if recipe.recipe_id in probe_ids or recipe.recipe_id in excluded_ids:
+                continue
+            if meal != "早餐" and self.book.of(recipe).course in DINNER_FORBIDDEN_COURSES:
+                continue
+            probes.append(recipe)
+            probe_ids.add(recipe.recipe_id)
+            extra_staples += 1
+            if extra_staples >= 60:
+                break
         for predicate in predicates:
             representatives = [recipe for recipe in candidates if predicate(recipe)][:8]
             probes.extend(recipe for recipe in representatives if recipe not in probes)
@@ -240,6 +264,7 @@ class EvaluationAgent:
         self.diet = QualitativeDietPolicy()
         for recipe in repository.recipes:
             self.diet.evidence(recipe)
+        self.book = DishProfileBook.from_repository(repository)
 
     def turn(self, session_id: str, user_id: str, profile: dict[str, Any], query: str,
              request_id: str | None = None) -> dict[str, Any]:
@@ -426,8 +451,13 @@ class EvaluationAgent:
                                           "health_goals", "style_preferences", "member_constraints",
                                           "participant_contexts", "available_ingredients", "ingredient_policy"):
                                 setattr(state, field, copy.deepcopy(getattr(baseline, field)))
-                        state.rejected_recipe_ids = list(used_ids)
-                    state.people_count = plan["people_count"] if plan["people_count"] > 1 else None
+                        # 同名菜在题库里有多条来源行，按菜名整组排除，避免同一天重复上桌。
+                        used_names = {recipe.name for recipe in
+                                      (self.repository.get(recipe_id) for recipe_id in used_ids) if recipe}
+                        state.rejected_recipe_ids = list(used_ids) + [
+                            recipe.recipe_id for recipe in self.repository.recipes
+                            if recipe.name in used_names and recipe.recipe_id not in used_ids]
+                    state.people_count = plan["people_count"]
                     state.meal_type = meal
                     state.max_dish_time_minutes = state.max_total_time_minutes = state.time_limit = None
                     store.replace(key, state)
@@ -442,9 +472,7 @@ class EvaluationAgent:
                     service = EvaluationConversationService(
                         self.repository, self.recommender, store, ParsedTurnProvider(per_meal, metrics), self.diet,
                     )
-                    dish_count = 3 if meal != "夜宵" else 2
-                    if plan["people_count"] > 1 and meal != "早餐":
-                        dish_count = min(12, max(4, plan["people_count"] + 1))
+                    dish_count = dish_target(plan["people_count"], meal)
                     response = service.turn(key, copy.deepcopy(profile), query, dish_count)
                     if response["needs_clarification"] or not response["current_menu"]:
                         return {"status": "needs_clarification", "message": response["assistant_message"]}
@@ -502,8 +530,17 @@ class EvaluationAgent:
                     state = restore_state(working["states"][f"{alternative}:{day}:{meal}"])
                     recipes = [self.repository.get(recipe_id) for recipe_id in state.current_menu]
                     nutrition = self.diet.nutrition.evaluate(recipes)
+                    courses = [self.book.of(recipe).course for recipe in recipes if recipe]
                     meals.append({"day": day, "meal_type": meal,
-                                  "recipes": [{"id": recipe.recipe_id, "name": recipe.name} for recipe in recipes],
+                                  "recipes": [{"id": recipe.recipe_id, "name": recipe.name,
+                                               "course": self.book.of(recipe).course,
+                                               "course_label": COURSE_LABELS.get(self.book.of(recipe).course, "其他")}
+                                              for recipe in recipes],
+                                  "structure": {"dish_count": len(recipes),
+                                                "meat_count": sum(course in {"MEAT_MAIN", "COLD"} for course in courses),
+                                                "vegetable_count": sum(course == "VEG_SIDE" for course in courses),
+                                                "soup_count": sum(course == "SOUP" for course in courses),
+                                                "staple_count": sum(course in {"RICE", "NOODLE", "DUMPLING"} for course in courses)},
                                   "nutrition": {key: nutrition[key] for key in
                                                 ("mode", "balanced", "has_staple", "has_protein", "has_vegetable", "summary")},
                                   "effective_constraints": EvaluationConversationService._effective_constraints(state)})
@@ -513,7 +550,10 @@ class EvaluationAgent:
         meals = alternatives[selected - 1]["meals"]
         return {"session_id": session_id, "userid": user_id, "status": "ok", "message": message,
                 "participant_count": plan.get("people_count", 1), "selected_alternative": selected,
-                "recipes": [recipe for meal in meals for recipe in meal["recipes"]], "meals": meals,
+                # 比赛协议约定顶层 recipes 只有 id/name；角色等扩展信息放在 meals 里，
+                # 免得严格的校验器因为多出 course 字段判我们不合法。
+                "recipes": [{"id": recipe["id"], "name": recipe["name"]}
+                            for meal in meals for recipe in meal["recipes"]], "meals": meals,
                 "alternatives": alternatives, "llm_used": True, "llm_calls": 1,
                 "intent": working.get("last_semantic", {}).get("intent"),
                 "notices": ["仅依据真实菜谱食材、标签和做法作定性建议，不推算营养含量或诊断疾病。"]}

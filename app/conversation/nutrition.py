@@ -7,6 +7,38 @@ from app.conversation.dish_groups import dish_family_key
 from app.core import Recipe
 
 
+# 只有这些形态才算"顶一顿饭的主食"。
+PRIMARY_STAPLE_EXTRA_TERMS: tuple[str, ...] = ("肠粉", "烧麦", "烧卖", "凉皮", "麻薯", "糯米")
+
+# 勾芡、裹粉、点心上的一点面粉都不算主食，这些信号必须先排除。
+_NON_STAPLE_SIGNALS: tuple[str, ...] = ("粉丝", "粉条", "勾芡", "淀粉水")
+
+
+def is_primary_staple(recipe: Recipe) -> bool:
+    """这一道菜本身能不能顶一顿饭的主食。
+
+    判定只看两件事：菜名点了主食（饭/面/粥/包子/饼…），或者第一主料就是米面薯。
+    配料表里的一点土豆、面粉糊、勾芡用的淀粉都不算——否则一桌菜看起来"有主食"，
+    实际端上来没有一口饭。组菜、营养校验、接口返回共用这一套口径。
+    """
+    name = "".join(str(recipe.name or "").split())
+    if not name:
+        return False
+    if any(signal in name for signal in _NON_STAPLE_SIGNALS):
+        return False
+    terms = QualitativeNutritionEvaluator.staple_name_terms + PRIMARY_STAPLE_EXTRA_TERMS
+    if any(term in name for term in terms) or name.endswith("饭"):
+        return True
+    if name.endswith("包") and any(
+            term in (recipe.ingredients_raw or "") for term in QualitativeNutritionEvaluator.flour_terms):
+        return True
+    names = [ingredient.canonical_name or ingredient.raw_name for ingredient in recipe.ingredients]
+    leading = names[0] if names else ""
+    return bool(leading) and any(
+        term in leading for term in QualitativeNutritionEvaluator.staple_ingredient_terms
+    ) and not any(term in leading for term in QualitativeNutritionEvaluator.staple_ingredient_exceptions)
+
+
 class QualitativeNutritionEvaluator:
     """Evaluate meal structure without inventing nutrient amounts."""
 

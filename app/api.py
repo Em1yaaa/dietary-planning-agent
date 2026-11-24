@@ -235,9 +235,11 @@ def conversation(conversation_id: str, request: RecommendationRequest, http_requ
     profile = request.profile or profiles.get(request.user_id)
     if profile is None: raise HTTPException(404, "用户不存在且未提供 profile")
     lock = sync_conversation_locks.setdefault(f"single:{conversation_id}", threading.Lock())
+    # 只有调用方真的传了 dish_count 才按它来；没传就交给"按人数定菜数"的规则。
+    explicit_count = request.dish_count if "dish_count" in request.model_fields_set else None
     with lock:
         result = conversation_service.turn(
-            conversation_id, profile, _with_fridge_context(request.query, account), request.dish_count,
+            conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
             client_message_id=request.client_message_id,
             remove_constraint_id=request.remove_constraint_id,
         )
@@ -268,7 +270,8 @@ def group_conversation(conversation_id: str, request: GroupRecommendationRequest
     lock = sync_conversation_locks.setdefault(f"group:{conversation_id}", threading.Lock())
     with lock:
         result = group_conversation_service.turn(
-            conversation_id, profile, request.query, request.dish_count,
+            conversation_id, profile, request.query,
+            request.dish_count if "dish_count" in request.model_fields_set else None,
             client_message_id=request.client_message_id,
             remove_constraint_id=request.remove_constraint_id,
         )
