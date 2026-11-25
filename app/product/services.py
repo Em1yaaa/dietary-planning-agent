@@ -12,10 +12,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, ClassVar
 
-from app.conversation.nutrition import QualitativeNutritionEvaluator
+from app.conversation.dish_groups import dish_family_key
+from app.conversation.nutrition import QualitativeNutritionEvaluator, is_primary_staple
 from app.core import IngredientNormalizer, Recipe, RecipeDataAdapter, RecipeRepository
+from app.planner.dish_profile import DishProfileBook
+from app.planner.composer import _protein_family
 from app.product.store import ProductStore
-from app.recommendation import SingleMealRecommendationService
+from app.recommendation import RecommendationEligibilityPolicy, SingleMealRecommendationService
 
 
 class RecipeImageService:
@@ -236,6 +239,15 @@ class MultiDayPlanner:
     """Generate a whole plan from three candidate pools rather than N independent meal calls."""
 
     meal_types = ("早餐", "午餐", "晚餐")
+    # 一餐的候选池里只能有"端得上桌的菜"。检索会按语义把饮品、甜品、烘焙点心
+    # 一并召回（“家常清淡”命中果蔬汁、银耳盅很自然），但把它们排进三餐，
+    # 三天计划就会出现“人参茶＋龟苓膏”这种一餐，用户看到的第一眼就不可信。
+    NON_DISH_COURSES: ClassVar[frozenset[str]] = frozenset(
+        {"DESSERT", "BEVERAGE", "PASTRY", "OTHER"}
+    )
+    # 单餐池子的下限。一次检索只回 48 条，三天九餐分下来蔬菜必然见底，
+    # 于是从全库按"餐次适配 + 是正经菜"补齐，保证每天都有菜可排。
+    POOL_FLOOR = 64
 
     def __init__(self, repository: RecipeRepository, recommender: SingleMealRecommendationService,
                  presenter: RecipePresenter) -> None:
@@ -243,20 +255,114 @@ class MultiDayPlanner:
         self.recommender = recommender
         self.presenter = presenter
         self.nutrition = QualitativeNutritionEvaluator()
+        self.book = DishProfileBook.from_repository(repository)
+
+    def _is_servable(self, recipe: Recipe, meal_type: str,
+                     exclude_terms: list[str] | None = None,
+                     exclude_tags: list[str] | None = None) -> bool:
+        if not RecommendationEligibilityPolicy.is_recommendable(recipe):
+            return False
+        if self.book.of(recipe).course in self.NON_DISH_COURSES:
+            return False
+        # 素菜的门槛放低一档：早饭配一碟拌菜很常见，
+        # 卡在 0.45 会让早餐只剩"菠菜汁馒头"这种颜色蔬菜。
+        floor = .30 if self.book.of(recipe).course in {"VEG_SIDE", "COLD"} else .45
+        if self.book.fit(recipe, meal_type) < floor:
+            return False
+        name = recipe.name
+        if any(term and term in name for term in (exclude_terms or [])):
+            return False
+        if exclude_tags and (set(exclude_tags) & set(recipe.taste_tags)
+                             or set(exclude_tags) & set(recipe.meal_tags)):
+            return False
+        return True
+
+    def _meal_pool(self, meal_type: str, recalled: list[Recipe],
+                   exclude_terms: list[str] | None = None,
+                   exclude_tags: list[str] | None = None,
+                   days: int = 3) -> list[Recipe]:
+        ranked = [recipe for recipe in recalled
+                  if self._is_servable(recipe, meal_type, exclude_terms, exclude_tags)]
+        seen = {recipe.recipe_id for recipe in ranked}
+        if len(ranked) < self.POOL_FLOOR:
+            extra = [recipe for recipe in self.repository.recipes
+                     if recipe.recipe_id not in seen
+                     and self._is_servable(recipe, meal_type, exclude_terms, exclude_tags)]
+            # 补齐时先看餐次契合度，再看耗时——早上不该排一道炖两小时的菜。
+            extra.sort(key=lambda recipe: (-self.book.fit(recipe, meal_type),
+                                           recipe.estimated_cooking_time or 999,
+                                           recipe.recipe_id))
+            for recipe in extra[:self.POOL_FLOOR - len(ranked)]:
+                ranked.append(recipe)
+                seen.add(recipe.recipe_id)
+        return self._ensure_role_floor(ranked, seen, meal_type, exclude_terms, exclude_tags, days)
+
+    def _ensure_role_floor(self, pool: list[Recipe], seen: set[str], meal_type: str,
+                           exclude_terms: list[str] | None,
+                           exclude_tags: list[str] | None, days: int = 3) -> list[Recipe]:
+        """主食/蛋白/蔬菜各留一个保底量。
+
+        按餐次契合度补池时，主食很容易被挤出前 64 名；排到第五天就会出现
+        "番茄牛腩＋烤金菇牛肉卷＋糖醋藕带"这种一桌没有饭的晚饭。
+        """
+        # 保底量按天数走：一周 21 餐，若只留 10 道主食，第四天就没饭可配了。
+        floors = {"STAPLE": min(40, 6 + days * 3), "PROTEIN": min(40, 6 + days * 2),
+                  "VEGETABLE": min(40, 6 + days * 2)}
+        counts = {role: 0 for role in floors}
+        for recipe in pool:
+            for role in floors:
+                if role in self.nutrition.categories(recipe):
+                    counts[role] += 1
+        short = {role: floor - counts[role] for role, floor in floors.items() if counts[role] < floor}
+        if not short:
+            return pool
+        extra = [recipe for recipe in self.repository.recipes
+                 if recipe.recipe_id not in seen
+                 and self._is_servable(recipe, meal_type, exclude_terms, exclude_tags)]
+        extra.sort(key=lambda recipe: (-self.book.fit(recipe, meal_type),
+                                       recipe.estimated_cooking_time or 999,
+                                       recipe.recipe_id))
+        for recipe in extra:
+            categories = self.nutrition.categories(recipe)
+            if not any(role in categories for role in short):
+                continue
+            pool.append(recipe)
+            seen.add(recipe.recipe_id)
+            for role in list(short):
+                if role in categories:
+                    short[role] -= 1
+                    if short[role] <= 0:
+                        short.pop(role)
+            if not short:
+                break
+        return pool
 
     def generate(self, profile: dict[str, Any], fridge_items: list[dict[str, Any]], query: str,
-                 days: int, start: date) -> dict[str, Any]:
+                 days: int, start: date,
+                 exclude_terms: list[str] | None = None,
+                 exclude_tags: list[str] | None = None) -> dict[str, Any]:
         if days not in {1, 3, 7}:
             raise ValueError("规划天数仅支持 1、3 或 7 天")
         pools: dict[str, list[Recipe]] = {}
+        filter_summary = {"terms": list(exclude_terms or []), "tags": list(exclude_tags or []),
+                          "candidates_before": 0, "candidates_after": 0, "removed": 0, "applied": False}
         # Three batched retrievals cover every day. We deliberately do not invoke the single-meal
         # pipeline 9 or 21 times, keeping latency and cross-meal decisions under one planner.
         for meal_type in self.meal_types:
             result = self.recommender.recommend(
-                profile, " ".join(filter(None, [query, meal_type])), meal_type=meal_type, dish_count=72
+                profile, " ".join(filter(None, [query, meal_type])), meal_type=meal_type, dish_count=72,
+                exclude_terms=exclude_terms, exclude_tags=exclude_tags,
             )
+            detail = result.get("scenario_filter") or {}
+            filter_summary["candidates_before"] += int(detail.get("candidates_before", 0) or 0)
+            filter_summary["candidates_after"] += int(detail.get("candidates_after", 0) or 0)
             recipes = [self.repository.get(item["recipe_id"]) for item in result["menu"]]
-            pools[meal_type] = [recipe for recipe in recipes if recipe is not None]
+            pools[meal_type] = self._meal_pool(
+                meal_type, [recipe for recipe in recipes if recipe is not None],
+                exclude_terms, exclude_tags, days,
+            )
+        filter_summary["removed"] = filter_summary["candidates_before"] - filter_summary["candidates_after"]
+        filter_summary["applied"] = filter_summary["removed"] > 0
 
         used: set[str] = set()
         ingredient_frequency: Counter[str] = Counter()
@@ -276,6 +382,7 @@ class MultiDayPlanner:
                 if len(selected) < 3:
                     fallback = [recipe for recipe in pools[meal_type] if recipe not in selected]
                     selected.extend(fallback[:3 - len(selected)])
+                selected = self._repair_grain_heavy_meal(selected, selection_pool, meal_type)
                 for recipe in selected:
                     used.add(recipe.recipe_id)
                     ingredient_frequency.update(self._core_ingredients(recipe))
@@ -313,7 +420,99 @@ class MultiDayPlanner:
                 ).values() if count > 1),
                 "principles": ["菜品短期不重复", "主食蛋白质蔬菜结构", "烹饪方式多样", "适度复用现有食材"],
             },
+            "scenario_filter": filter_summary,
         }
+
+    GRAIN_COURSES: ClassVar[frozenset[str]] = frozenset(
+        {"RICE", "NOODLE", "PORRIDGE", "BUN", "DUMPLING", "FLATBREAD", "PASTRY", "BREAD"}
+    )
+
+    def _grain_like(self, recipe: Recipe) -> bool:
+        return is_primary_staple(recipe) or self.book.of(recipe).course in self.GRAIN_COURSES
+
+    def _dish_group(self, recipe: Recipe) -> str | None:
+        """同桌去重的分组键：同类主食按形态合并，蛋类单独成组。
+
+        红糖馒头和菠菜汁馒头名字里没有可共用的家族词，但摆一桌就是凑数；
+        蒸蛋、蛋羹、炒蛋同理。
+        """
+        if self._grain_like(recipe):
+            return self.book.of(recipe).course
+        if "蛋" in recipe.name:
+            return "蛋类"
+        # 主料家族：两道鱿鱼、两道鲈鱼、两道鸡翅摆一桌都是凑数。
+        # 只看荤菜主料，素菜同族（两道青菜）比两道鱼轻得多，不在这里限。
+        family = _protein_family(recipe)
+        if family:
+            return f"主料:{family}"
+        return dish_family_key(recipe)
+
+    def _repair_grain_heavy_meal(self, selected: list[Recipe], pool: list[Recipe],
+                                 meal_type: str) -> list[Recipe]:
+        """一顿里最多几道"主食型"，超了就把后面那道换掉。
+
+        营养评估只看"有没有主食"，不看"是不是三道都是主食"：红糖馒头＋三鲜蛋羹＋
+        菠菜汁馒头在它眼里是 balanced，但一桌三样面食不像一顿饭。早餐容得下两样
+        （粥＋包子），午晚餐只留一道。
+        """
+        limit = 2 if meal_type == "早餐" else 1
+        indexes = [index for index, recipe in enumerate(selected) if self._grain_like(recipe)]
+        result = list(selected)
+        for index in reversed(indexes[limit:]):
+            replacement = self._replacement_for(result, pool, index, meal_type)
+            if replacement is not None:
+                result[index] = replacement
+        # 同一家族只留一道：红糖馒头＋菠菜馒头这类"换个颜色算两道"的搭配，
+        # 摆到桌上就是凑数。
+        seen: set[str] = set()
+        for index, recipe in enumerate(result):
+            group = self._dish_group(recipe)
+            if group and group in seen:
+                replacement = self._replacement_for(result, pool, index, meal_type, avoid=group)
+                if replacement is not None:
+                    result[index] = replacement
+                    group = self._dish_group(replacement)
+            if group:
+                seen.add(group)
+        return result
+
+    def _replacement_for(self, result: list[Recipe], pool: list[Recipe], index: int,
+                         meal_type: str, avoid: str | None = None) -> Recipe | None:
+        current = {recipe.recipe_id for recipe in result}
+        families = {family for position, recipe in enumerate(result)
+                    if position != index and (family := dish_family_key(recipe))}
+        groups = {group for position, recipe in enumerate(result)
+                  if position != index and (group := self._dish_group(recipe))}
+        if avoid:
+            groups.add(avoid)
+        others = [recipe for position, recipe in enumerate(result) if position != index]
+        missing = [role for role in self.nutrition.required_categories
+                   if role not in self.nutrition.assign_required_roles(others)]
+        rank = {recipe.recipe_id: position for position, recipe in enumerate(pool)}
+        covered = set(self.nutrition.assign_required_roles(result))
+        best: Recipe | None = None
+        best_key: tuple[int, float, int] | None = None
+        for recipe in pool:
+            if recipe.recipe_id in current or self._grain_like(recipe):
+                continue
+            family = dish_family_key(recipe)
+            if family and family in families:
+                continue
+            group = self._dish_group(recipe)
+            if group and group in groups:
+                continue
+            trial = list(result)
+            trial[index] = recipe
+            # 换进来的那道不能把已经端得出来的角色换没了；能补上缺的角色更好。
+            if not covered <= set(self.nutrition.assign_required_roles(trial)):
+                continue
+            categories = self.nutrition.categories(recipe)
+            key = (sum(1 for role in missing if role in categories),
+                   self.book.fit(recipe, meal_type),
+                   -rank.get(recipe.recipe_id, 10 ** 6))
+            if best_key is None or key > best_key:
+                best, best_key = recipe, key
+        return best
 
     def _rank(self, candidates: list[Recipe], used: set[str], ingredient_frequency: Counter[str],
               method_frequency: Counter[str], protein_frequency: Counter[str],

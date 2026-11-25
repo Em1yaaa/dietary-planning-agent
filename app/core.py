@@ -149,6 +149,9 @@ class Recipe:
     source_file: str
     source_row: int
     content_hash: str
+    # 由 app/ontology 生成的多维标签（食物种类/营养素/食性/功效/症状），
+    # 与原始 CSV 分离存放，不参与 content_hash，菜谱真实性校验不受影响。
+    ontology: dict[str, Any] | None = None
 
     @property
     def document(self) -> str:
@@ -195,7 +198,36 @@ class RecipeRepository:
                 recipe = adapter.adapt(row, path.name, source_row, duplicates[key])
                 duplicates[key] += 1
                 recipes.append(recipe)
+        cls.attach_ontology(recipes)
         return cls(recipes, encoding)
+
+    @staticmethod
+    def attach_ontology(recipes: list[Recipe], path: Path | None = None) -> int:
+        """挂载 data/recipe_ontology.json 中的多维标签，返回成功挂载条数。
+
+        侧车文件与 CSV 同序生成，按位置对齐；长度不一致时不挂载，避免错配。
+        """
+        sidecar = path or (REFERENCE.parent / "data" / "recipe_ontology.json")
+        if not sidecar.exists():
+            return 0
+        try:
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        records = payload.get("recipes") or []
+        if len(records) != len(recipes):
+            return 0
+        for recipe, record in zip(recipes, records):
+            recipe.ontology = {
+                "food_categories": record.get("food_categories", []),
+                "nutrients": record.get("nutrients", []),
+                "natures": record.get("natures", []),
+                "efficacies": record.get("efficacies", []),
+                "suitable_symptoms": record.get("suitable_symptoms", []),
+                "taboo_symptoms": record.get("taboo_symptoms", []),
+                "ingredients": record.get("ingredients", []),
+            }
+        return len(records)
 
     def get(self, recipe_id: str) -> Recipe | None:
         return self._by_id.get(recipe_id)

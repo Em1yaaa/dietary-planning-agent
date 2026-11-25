@@ -12,7 +12,11 @@ from typing import Any, ClassVar
 import httpx
 
 from app.core import Recipe, RecipeRepository
-from app.recommendation import GroupMealRecommendationService, SingleMealRecommendationService
+from app.recommendation import (
+    GroupMealRecommendationService,
+    SingleMealRecommendationService,
+    scenario_exclusions,
+)
 
 MEDICAL_NOTICE = "本系统提供饮食与生活方式辅助信息，不用于疾病诊断或替代医生诊疗。"
 
@@ -366,7 +370,8 @@ class HouseholdMealPlanner:
         self.aggregator = HouseholdHealthAggregator()
         self.goal_planner = GoalPlanningService()
 
-    def plan(self, members: list[dict[str, Any]], query: str, dish_count: int = 4) -> dict[str, Any]:
+    def plan(self, members: list[dict[str, Any]], query: str, dish_count: int = 4,
+             scenario: dict[str, Any] | None = None) -> dict[str, Any]:
         if not members:
             raise ValueError("请至少选择一位参与用餐的家庭成员")
         aggregate = self.aggregator.aggregate(members)
@@ -375,6 +380,10 @@ class HouseholdMealPlanner:
         matched_rules = [rule for member in members for rule in member.get("dietary_guidance", [])]
         prefer = list(dict.fromkeys(value for rule in matched_rules for value in rule.get("strategy", {}).get("prefer", [])))
         reduce = list(dict.fromkeys(value for rule in matched_rules for value in rule.get("strategy", {}).get("reduce", [])))
+        if scenario:
+            # 场景模板只追加"倾向"，真正的过敏与忌口仍由硬约束校验负责。
+            prefer = list(dict.fromkeys([*scenario.get("prefer", []), *prefer]))
+            reduce = list(dict.fromkeys([*scenario.get("reduce", []), *(scenario.get("avoid", [])), *reduce]))
         profile = {
             "id": "household-plan",
             "过敏食材": aggregate["common_constraints"]["excluded_ingredients"],
@@ -386,14 +395,28 @@ class HouseholdMealPlanner:
             "_planning_mode": "HOUSEHOLD_SHARED_MEAL",
             "participant_count": len(members),
         }
+        if scenario:
+            profile["膳食场景"] = scenario.get("name", "")
         strategy_text = " ".join(filter(None, [
             f"优先考虑{'、'.join(prefer)}" if prefer else "",
             f"减少{'、'.join(reduce)}" if reduce else "",
         ]))
+        scenario_text = ""
+        if scenario:
+            scenario_text = " ".join(filter(None, [
+                f"当前场景为{scenario.get('name', '')}",
+                f"侧重{'、'.join(scenario.get('focus', []))}" if scenario.get("focus") else "",
+            ]))
         contextual_query = " ".join(filter(None, [
-            query, "家庭共享菜", "营养结构包含主食蛋白质来源和蔬菜", "、".join(goal_labels), strategy_text,
+            query, "家庭共享菜", "营养结构包含主食蛋白质来源和蔬菜", "、".join(goal_labels),
+            strategy_text, scenario_text,
         ]))
-        recommendation = self.recommender.recommend(profile, contextual_query, dish_count=dish_count)
+        scenario_terms, scenario_tags = scenario_exclusions(scenario)
+        recommendation = self.recommender.recommend(
+            profile, contextual_query, dish_count=dish_count,
+            exclude_terms=scenario_terms or None,
+            exclude_tags=scenario_tags or None,
+        )
         adjustments = [self.goal_planner.member_guidance(member) for member in members]
         return {
             "participants": [{"id": m["id"], "display_name": m["display_name"], "relationship": m["relationship"]} for m in members],
@@ -401,6 +424,8 @@ class HouseholdMealPlanner:
             "member_adjustments": adjustments,
             "conflict_explanations": aggregate["conflicts"],
             "household_constraints": aggregate,
+            "scenario": scenario,
+            "scenario_filter": recommendation.get("scenario_filter"),
             "numeric_nutrition": None,
             "nutrition_mode": "QUALITATIVE",
             "explanation": "优先生成一桌共享菜，再按成员健康目标补充个体化食用与搭配说明。",

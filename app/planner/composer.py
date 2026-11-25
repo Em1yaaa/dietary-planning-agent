@@ -112,10 +112,15 @@ class MenuComposer:
                          if self.book.of(recipe).course in {"RICE", "NOODLE", "BUN", "PORRIDGE",
                                                             "FLATBREAD", "BREAD", "DUMPLING"}]
             elif meal == "夜宵":
-                # 夜宵要热乎好消化，一碗汤面、馄饨、粥都算主食。
-                exact = [recipe for recipe in candidates
-                         if self.book.of(recipe).course in {"RICE", "NOODLE", "PORRIDGE",
-                                                            "DUMPLING", "WONTON", "FLATBREAD"}]
+                # 夜宵要热乎好消化：一碗汤面、馄饨、粥优先；没有这些才退到饭和饼。
+                hot = [recipe for recipe in candidates
+                       if self.book.of(recipe).course in {"NOODLE", "WONTON", "PORRIDGE", "DUMPLING"}]
+                if hot:
+                    exact = hot
+                else:
+                    exact = [recipe for recipe in candidates
+                             if self.book.of(recipe).course in {"RICE", "NOODLE", "PORRIDGE",
+                                                                "DUMPLING", "WONTON", "FLATBREAD"}]
             else:
                 # 正餐主食位只认"顶一顿饭"的谷薯：米饭、面食、含米面薯的饭类。
                 # 粉丝汤、土豆配菜、面包吐司包子都不占正餐主食位。
@@ -525,13 +530,33 @@ class MenuComposer:
                 # 主食位从全库主食池补，检索池里常常一道米饭都没有。
                 extra = staple_pool if staple_pool is not None else self.book.staples
                 seen_ids = {recipe.recipe_id for recipe in source}
-                source.extend(recipe for recipe in extra if recipe.recipe_id not in seen_ids)
+                for extra_recipe in extra:
+                    if extra_recipe.recipe_id in seen_ids:
+                        continue
+                    source.append(extra_recipe)
+                    # 全库主食池里的菜不在检索池里，没有名次。若按 9999 计，
+                    # 排序分会被扣到 -3500，于是永远选不上——夜宵明明有粥和汤面，
+                    # 最后却只能端一份意大利饭上来。
+                    rank.setdefault(extra_recipe.recipe_id, len(candidates))
+            def family_ok(recipe: Recipe) -> bool:
+                """同一主料别在一桌菜里重复上。
+
+                用户说"主菜可以考虑鱼或者鸡翅"，结果端上来嫩烤鱼＋香辣烤鱼——
+                两道鱼等于没做选择。小桌（≤3 道）同族只留一道，大桌最多两道。
+                """
+                family = _main_family(recipe)
+                if not family:
+                    return True
+                same = sum(1 for item in chosen if _main_family(item) == family)
+                return same < (1 if cap <= 3 else 2)
+
             pool = [recipe for recipe in self._pool_for(slot, source, meal)
                     if recipe.recipe_id not in chosen_ids and recipe.recipe_id not in exclude_ids
                     and _name_key(recipe.name) not in used_names
                     # 主食只占主食位。粥、饭、面跑去当"素菜"或"蛋白菜"，
                     # 会让一餐出现两道谷薯，整桌菜就散了。
                     and (slot.course == "STAPLE" or not is_primary_staple(recipe))
+                    and family_ok(recipe)
                     and within_capacity(recipe)]
             taken = 0
             while pool and taken < need and len(chosen) < cap:

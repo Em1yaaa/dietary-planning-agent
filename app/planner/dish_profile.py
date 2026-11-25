@@ -40,7 +40,21 @@ DESSERT_TERMS = (
     "绿豆糕", "桂花糕", "拉糕", "钵仔糕", "叶儿粑", "糍粑", "艾窝窝", "豌豆黄",
     "马卡龙", "玛德琳", "罐头", "果酱", "红豆沙", "冰沙", "酸奶泥", "薯泥",
     "糖霜", "芝麻糖", "银耳盅", "烤梨", "蒸橙", "烤橙", "糖葫芦", "果脯", "蜜饯",
+    # 青团、艾草团是糯米点心；"肉松青团"里的肉松只是馅，不能把整只青团算成荤菜。
+    "青团", "艾团", "草头饼",
 )
+# 蒸蛋/炖蛋是早餐的蛋白位，不是汤。原先把"鸡蛋羹、芙蓉蒸蛋"判成 SOUP，
+# 导致早餐蛋白槽里没有蛋，用户说"只剩鸡蛋"却配不出蛋菜。
+STEAMED_EGG_TERMS = ("鸡蛋羹", "蛋羹", "蒸蛋", "蒸鸡蛋", "炖蛋", "水蒸蛋", "芙蓉蛋", "冰花炖蛋")
+# 蜜饯、果干、冰棍这类是零食，正餐桌上一道都不该出现
+# （六味山楂条曾被当成素菜端进"四菜一汤"）。
+SNACK_TERMS = (
+    "山楂条", "山楂片", "山楂糕", "果丹皮", "果脯", "蜜饯", "话梅", "红枣片", "枣片",
+    "肉干", "牛肉干", "猪肉脯", "薯片", "冰棍", "棒冰", "雪糕", "牛轧糖", "芝麻糖",
+    "酥糖", "奶糖", "软糖", "棉花糖",
+)
+# 西式主食/套餐：能吃，但不是"热乎夜宵"和家常晚餐的形态。
+WESTERN_TERMS = ("意大利", "披萨", "比萨", "汉堡", "牛排", "焗饭", "烩饭", "三明治", "吐司", "意面")
 PORRIDGE_TERMS = ("粥", "米糊", "糊糊", "燕麦糊")
 BUN_TERMS = ("包子", "蒸包", "小笼", "灌汤包", "花卷", "馒头", "馍", "烧麦", "烧卖", "窝头", "发糕", "马拉糕")
 DUMPLING_TERMS = ("饺子", "水饺", "蒸饺", "煎饺", "馄饨", "云吞", "抄手", "锅贴")
@@ -66,6 +80,8 @@ ANIMAL_TERMS = (
     # 只写物种名、不带"鱼/虾"字的菜：东星斑、石斑、瑶柱、干贝、大连鲍。
     "东星斑", "石斑", "瑶柱", "干贝", "淡菜", "鲍", "鲽鱼", "多宝鱼", "龙利鱼", "巴沙鱼",
     "海蛎", "蛎", "牡蛎", "生蚝", "毛蚶", "血蛤", "海瓜子",
+    # "河鳗"不带"鱼"字，曾让"烤鳗鱼"因为配料里有洋葱被判成素菜。
+    "鳗", "鲑", "鲷", "鮰", "鲮", "鳊", "鲶", "鲅", "鳕",
 )
 ANIMAL_EXCLUDE = (
     "鸡精", "鸡腿菇", "鸡粉", "鱼露", "鱼腥草", "蒸鱼豉油", "牛蒡", "素鸡", "素肉",
@@ -184,6 +200,23 @@ def _vegetable_evidence(recipe: Recipe) -> list[str]:
     return list(dict.fromkeys(hits))
 
 
+EGG_TERMS = ("鸡蛋", "鸭蛋", "鹅蛋", "鹌鹑蛋", "皮蛋", "咸蛋", "实蛋")
+# 主料是豆腐/豆干的，算素菜而不是"未见明确主料"
+SOY_TERMS = ("豆腐", "豆干", "香干", "腐竹", "豆皮", "千张", "油豆腐", "豆腐皮", "米豆腐")
+# 以这些字结尾、又没有荤食材的，是烘焙点心而不是菜
+PASTRY_SUFFIX = ("球", "棒", "卷", "酥", "塔", "挞", "派")
+
+
+def _egg_evidence(recipe: Recipe) -> list[str]:
+    """蛋本身不进 ANIMAL_TERMS（蛋奶不算荤），但卤蛋、炒蛋确实是早餐的蛋白菜。"""
+    hits: list[str] = []
+    for ingredient in recipe.ingredients:
+        name = ingredient.canonical_name or ingredient.raw_name
+        if name and _contains_any(name, EGG_TERMS):
+            hits.append(name)
+    return list(dict.fromkeys(hits))
+
+
 DOUGH_FLOUR_TERMS: tuple[str, ...] = (
     "面粉", "中筋粉", "低筋粉", "高筋粉", "全麦粉", "糯米粉", "粘米粉", "玉米面", "澄面",
 )
@@ -214,7 +247,9 @@ def classify(recipe: Recipe) -> DishProfile:
 
     # 0) 调味料：题库里有"千岛沙拉酱""烧烤酱"这类酱汁条目，它们是配料不是一道菜，
     #    否则会出现"凉菜：千岛沙拉酱"这种菜单。
-    if re.search(r"(?:酱|沙司|蘸料|凉拌汁)$", name) and "配" not in name and "面" not in name:
+    #    例外只留给"以面收尾"的正经面食（炸酱面）；"炸酱面酱"仍是酱，不是面。
+    if (re.search(r"(?:酱|沙司|蘸料|凉拌汁)$", name) and "配" not in name
+            and not name.endswith("面")):
         set_course("OTHER", "菜名为酱/汁/沙司（调味料，不计为一道菜）")
     # 1) 饮品
     elif (hit := _contains_any(name, BEVERAGE_TERMS)) and not _contains_any(name, BEVERAGE_EXCLUDE):
@@ -223,6 +258,15 @@ def classify(recipe: Recipe) -> DishProfile:
         set_course("BEVERAGE", "菜名以饮/汁结尾")
     elif name.endswith("茶") and not _contains_any(name, ("茶香", "茶油", "茶叶蛋", "茶树菇", "油菜", "茶干")):
         set_course("BEVERAGE", "菜名以茶结尾")
+    # 1.5) 蒸蛋/蛋羹：早餐蛋白位的主力，不能因为名字带"羹"就归成汤
+    elif _contains_any(name, STEAMED_EGG_TERMS) and "汤" not in name:
+        set_course("MEAT_MAIN", "菜名为蒸蛋/蛋羹（按蛋白菜处理）")
+    # 1.6) 零食蜜饯：正餐桌上一道都不该出现
+    elif hit := _contains_any(name, SNACK_TERMS):
+        set_course("DESSERT", f"菜名含“{hit}”（零食，不进正餐）")
+    # 1.7) 果膏/膏方（秋梨膏、枇杷膏）：当甜品处理，别当菜
+    elif name.endswith("膏") and not _contains_any(name, ("膏蟹", "蟹膏", "虾膏")):
+        set_course("DESSERT", "菜名以膏结尾（果膏/膏方）")
     # 2) 烘焙与甜点
     elif hit := _contains_any(name, PASTRY_TERMS):
         course = "BREAD" if _contains_any(name, BREAD_TERMS) else "PASTRY"
@@ -256,6 +300,13 @@ def classify(recipe: Recipe) -> DishProfile:
         animals = _animal_evidence(recipe)
         if animals:
             set_course("MEAT_MAIN", "食材含" + "、".join(animals[:3]))
+        elif eggs := _egg_evidence(recipe):
+            # 卤蛋、枸杞蒸鸡蛋、炒蛋：蛋不算荤食材，但它们是早餐蛋白位要的那道。
+            # 麻薯包、蛋挞这类点心食材里也有鸡蛋，不能因此被当成一道荤菜。
+            if name.endswith(("包", "饼", "糕", "酥", "球", "条", "卷", "塔", "挞", "派")):
+                set_course("PASTRY", "菜名为点心形态（含蛋，但仍按点心处理）")
+            else:
+                set_course("MEAT_MAIN", "主料为" + "、".join(eggs[:2]) + "（蛋白菜）")
         elif _dough_evidence(recipe):
             # 面粉＋酵母/泡打粉就是发面面点。它算主食形态，不能因为馅里是南瓜泥
             # 就被当成一道素菜端上晚餐桌（“小金猪”＝豆沙包，曾作为素菜出现）。
@@ -264,6 +315,10 @@ def classify(recipe: Recipe) -> DishProfile:
             veggies = _vegetable_evidence(recipe)
             if veggies:
                 set_course("VEG_SIDE", "食材含" + "、".join(veggies[:3]))
+            elif any(term in name for term in SOY_TERMS):
+                set_course("VEG_SIDE", "菜名含豆制品（按素菜处理）")
+            elif name.endswith(PASTRY_SUFFIX):
+                set_course("PASTRY", "菜名以球/棒/卷/酥/挞结尾（无荤食材，按点心处理）")
             elif name.endswith("糕"):
                 set_course("BUN", "菜名以糕结尾（无荤食材，按面点处理）")
             else:
@@ -288,7 +343,7 @@ def classify(recipe: Recipe) -> DishProfile:
 
     # 餐次适配：形态决定基线，菜名里的“早餐/早点”直接锁定
     base_fit = {
-        "RICE": {"早餐": .25, "午餐": 1.0, "晚餐": .95, "夜宵": .6},
+        "RICE": {"早餐": .25, "午餐": 1.0, "晚餐": .95, "夜宵": .3},
         "NOODLE": {"早餐": .55, "午餐": 1.0, "晚餐": .9, "夜宵": .8},
         "PORRIDGE": {"早餐": 1.0, "午餐": .2, "晚餐": .2, "夜宵": .5},
         "BUN": {"早餐": 1.0, "午餐": .12, "晚餐": .1, "夜宵": .35},
@@ -308,6 +363,14 @@ def classify(recipe: Recipe) -> DishProfile:
     if _contains_any(name, BREAKFAST_NAME_TERMS):
         meal_fit = {"早餐": 1.0, "午餐": .05, "晚餐": .05, "夜宵": .1}
         reasons.append("菜名自带早餐定位")
+    # 蒸蛋/蛋羹是早餐蛋白位最常用的那道，四餐都能上，早餐优先。
+    if _contains_any(name, STEAMED_EGG_TERMS) and "汤" not in name:
+        meal_fit = {"早餐": 1.0, "午餐": .85, "晚餐": .8, "夜宵": .55}
+        reasons.append("蒸蛋/蛋羹适配早餐蛋白位")
+    # 西式主食/套餐不当夜宵：用户说"热乎夜宵"时，意大利饭、汉堡、披萨都不合适。
+    if _contains_any(name, WESTERN_TERMS):
+        meal_fit["夜宵"] = min(meal_fit["夜宵"], .15)
+        reasons.append("西式菜品，不适合作夜宵")
     # 咸口蒸点（烧麦/小笼）和甜点区分：甜口点心正餐几乎不出现
     if course in {"PASTRY", "DESSERT"} and _contains_any(name, ("甜", "糖", "蜜", "奶", "芝士")):
         meal_fit["午餐"] = meal_fit["晚餐"] = .03
@@ -357,12 +420,23 @@ class DishProfileBook:
 
     @property
     def staples(self) -> list[Recipe]:
-        """全库"能顶一顿饭"的谷薯主食，检索池没命中时用它兜底。"""
+        """全库"能顶一顿饭"的谷薯主食，检索池没命中时用它兜底。
+
+        甜品、饮品、烘焙点心不占主食位：芝麻汤圆的糯米粉也是谷薯，
+        但把它当"这餐的饭"补进四菜一汤，端上来就是一道甜品冒充主食。
+        """
         if self._staples is None:
             from app.conversation.nutrition import is_primary_staple
             from app.recommendation import RecommendationEligibilityPolicy
-            self._staples = [recipe for recipe in self.recipes if is_primary_staple(recipe)
-                             and RecommendationEligibilityPolicy.is_recommendable(recipe)]
+
+            def usable(recipe: Recipe) -> bool:
+                if not is_primary_staple(recipe):
+                    return False
+                if not RecommendationEligibilityPolicy.is_recommendable(recipe):
+                    return False
+                return self.of(recipe).course not in {"DESSERT", "BEVERAGE", "PASTRY"}
+
+            self._staples = [recipe for recipe in self.recipes if usable(recipe)]
         return self._staples
 
     def role_pools(self, nutrition: Any) -> dict[str, list[Recipe]]:

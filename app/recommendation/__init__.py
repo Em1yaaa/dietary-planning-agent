@@ -47,7 +47,9 @@ class RecommendationEligibilityPolicy:
     @staticmethod
     def is_soup(recipe: Recipe) -> bool:
         name = recipe.name
-        if "汤圆" in name:
+        # 汤圆是甜品；蛋羹/蒸蛋是蛋白菜——名字带"汤/羹"但不是一道汤。
+        # 不排掉它们，"四菜一汤"里那碗蛋羹会把真汤挤成"多余的那道汤"删掉。
+        if any(term in name for term in ("汤圆", "蛋羹", "蒸蛋", "蒸鸡蛋", "炖蛋", "水蒸蛋", "芙蓉蛋")):
             return False
         return any(term in name for term in ("汤", "羹", "炖汤")) or (
             "煲" in name and not any(term in name for term in ("煲仔", "饭", "粥"))
@@ -102,6 +104,21 @@ class RecommendationEligibilityPolicy:
         return result
 
 
+def scenario_exclusions(scenario: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    """把场景模板翻译成硬过滤参数：文本回避词 + 需要整类剔除的标签。
+
+    所有场景都面向正餐，因此固定剔除「下午茶」标签；若场景回避清单里出现
+    甜味类词，则连同 taste_tags 中的「甜」一起剔除，避免甜品从标签维度漏进来。
+    """
+    if not scenario:
+        return [], []
+    terms = [str(term) for term in (scenario.get("avoid") or []) if term]
+    tags = ["下午茶"]
+    if any(term in terms for term in ("甜品", "蛋糕", "酥皮", "高糖", "甜")):
+        tags.append("甜")
+    return terms, sorted(set(tags))
+
+
 class EvidenceGroundedExplanation:
     @staticmethod
     def render(menu: list[dict[str, Any]]) -> str:
@@ -128,7 +145,9 @@ class SingleMealRecommendationService:
         )
 
     def recommend(self, profile: dict[str, Any], query: str, meal_type: str | None = None,
-                  dish_count: int = 3, previous_ids: list[str] | None = None) -> dict[str, Any]:
+                  dish_count: int = 3, previous_ids: list[str] | None = None,
+                  exclude_terms: list[str] | None = None,
+                  exclude_tags: list[str] | None = None) -> dict[str, Any]:
         total_started = time.perf_counter(); started = time.perf_counter()
         constraints = self.compiler.compile(profile, " ".join(filter(None, [query, meal_type])))
         constraint_ms = (time.perf_counter()-started)*1000
@@ -144,6 +163,32 @@ class SingleMealRecommendationService:
             and hard_validator.validate([x], constraints)["passed"]
         ]
         allergen_ms = (time.perf_counter()-started)*1000
+        # 膳食场景的「回避清单」按硬过滤执行：命中任一回避词的菜谱不进入候选。
+        # 若过滤后可用菜谱过少，则退回不过滤，避免场景导致无菜可出。
+        scenario_terms = [term for term in (exclude_terms or []) if term]
+        floor = max(dish_count * 4, 16)
+        scenario_filter = {"terms": scenario_terms, "tags": sorted(set(exclude_tags or [])),
+                           "candidates_before": len(allowed), "candidates_after": len(allowed),
+                           "applied": False, "reason": ""}
+        if scenario_terms:
+            filtered = [
+                x for x in allowed
+                if not any(term in x.document for term in scenario_terms)
+            ]
+            if len(filtered) >= floor:
+                allowed = filtered
+            else:
+                scenario_filter["reason"] = "回避词过滤后候选不足，已退回未过滤候选"
+        if exclude_tags:
+            tagged = [
+                x for x in allowed
+                if not (set(exclude_tags) & set(x.taste_tags)) and not (set(exclude_tags) & set(x.meal_tags))
+            ]
+            if len(tagged) >= floor:
+                allowed = tagged
+        scenario_filter["candidates_after"] = len(allowed)
+        scenario_filter["removed"] = scenario_filter["candidates_before"] - len(allowed)
+        scenario_filter["applied"] = scenario_filter["removed"] > 0
         started = time.perf_counter(); candidates, retrieval_timing = self.retriever.search(query, allowed, 50)
         requested = [str(x.target) for x in constraints
                      if x.operator == "INCLUDE" and x.type == "INGREDIENT"
@@ -188,6 +233,7 @@ class SingleMealRecommendationService:
                 "nutrition_evaluation": NutritionEvaluator.evaluate(nutrition),
                 "explanation": EvidenceGroundedExplanation.render(menu),
                 "medical_notices": HealthRuleRegistry.indicator_notices(profile),
+                "scenario_filter": scenario_filter,
                 "validation": {"hard_constraints_passed": validation["passed"],
                                "allergen_passed": all(not x["allergen_violations"] for x in menu),
                                "recipe_authenticity_passed": authentic,

@@ -135,7 +135,10 @@ class Neo4jKnowledgeGraph:
         )
         return list(result.records if hasattr(result, "records") else result[0])
 
-    def status(self) -> dict[str, Any]:
+    def status(self, local: dict[str, int] | None = None) -> dict[str, Any]:
+        # 未连接图数据库时用本地库规模兜底，避免管理页显示为全 0 而看不出数据量。
+        fallback = {"recipes": int((local or {}).get("recipes", 0)),
+                    "users": int((local or {}).get("users", 0))}
         if not self.configured:
             message = (
                 "Neo4j 尚未配置"
@@ -145,12 +148,13 @@ class Neo4jKnowledgeGraph:
             return {
                 "configured": False,
                 "connected": False,
+                "fallback": True,
                 "database": self.settings.database,
-                "recipes": 0,
-                "users": 0,
+                "recipes": fallback["recipes"],
+                "users": fallback["users"],
                 "nodes": 0,
                 "relationships": 0,
-                "message": message,
+                "message": f"{message}；当前展示本地菜谱库规模，图谱统计需启动 neo4j 服务后可用。",
             }
         try:
             self._get_driver().verify_connectivity()
@@ -172,6 +176,7 @@ class Neo4jKnowledgeGraph:
             return {
                 "configured": True,
                 "connected": True,
+                "fallback": False,
                 "database": self.settings.database,
                 "recipes": int(row.get("recipes", 0)),
                 "users": int(row.get("users", 0)),
@@ -183,12 +188,13 @@ class Neo4jKnowledgeGraph:
             return {
                 "configured": True,
                 "connected": False,
+                "fallback": True,
                 "database": self.settings.database,
-                "recipes": 0,
-                "users": 0,
+                "recipes": fallback["recipes"],
+                "users": fallback["users"],
                 "nodes": 0,
                 "relationships": 0,
-                "message": f"Neo4j 连接失败：{exc}",
+                "message": f"Neo4j 连接失败：{exc}；当前展示本地菜谱库规模，图谱统计需启动 neo4j 服务后可用。",
             }
 
     @staticmethod
@@ -438,13 +444,181 @@ class Neo4jKnowledgeGraph:
                     profile_query,
                     {"dataset": DATASET, "rows": profile_rows[start:start + batch_size]},
                 )
+            semantic = self.sync_semantic_layer(batch_size=max(50, batch_size))
             result = self.status()
             result.update({
                 "status": "synced",
                 "source_recipes": len(self.repository.recipes),
                 "source_users": len(self.profiles),
+                "semantic_layer": semantic,
             })
             return result
+
+    def sync_semantic_layer(self, batch_size: int = 200) -> dict[str, int]:
+        """按报告第 14/15 页的 8 概念、7 关系补齐营养语义层。
+
+        新增概念：食物种类、营养素、症状、食物图片
+        新增关系：含有(CONTAINS)、分类(BELONGS_TO)、富含(RICH_IN)、
+                  宜搭配(PAIR_WITH)、有图像(HAS_IMAGE)、宜用(SUITABLE_FOR_FOOD)、
+                  忌用(TABOO_FOR_FOOD)、限制(RESTRICTED_FOR)
+        """
+        from app.ontology import lookup
+        from app.ontology.foods import EFFICACIES
+
+        for label in ("FotileFoodCategory", "FotileNutrient", "FotileSymptom", "FotileFoodImage"):
+            self._execute(
+                f"CREATE CONSTRAINT fotile_{label.lower()}_key IF NOT EXISTS "
+                f"FOR (node:{label}) REQUIRE node.key IS UNIQUE"
+            )
+        self._execute(
+            """
+            MATCH (node)
+            WHERE node.dataset = $dataset
+              AND (node:FotileFoodCategory OR node:FotileNutrient
+                   OR node:FotileSymptom OR node:FotileFoodImage)
+            DETACH DELETE node
+            """,
+            {"dataset": DATASET},
+        )
+        # 清掉早期用错主键前缀写进来的重复食材节点（food::xxx），保持单一食材词表
+        self._execute(
+            """
+            MATCH (node:FotileIngredient)
+            WHERE node.key STARTS WITH 'food::'
+            DETACH DELETE node
+            """
+        )
+
+        # 食物 -> 食物种类 / 营养素
+        nutrient_index: dict[str, dict[str, set[str]]] = {}
+        pair_counts: dict[tuple[str, str], int] = {}
+        for recipe in self.repository.recipes:
+            ingredients = (recipe.ontology or {}).get("ingredients") or []
+            for item in ingredients:
+                info = lookup(item)
+                if info is None:
+                    continue
+                category, rich, _nature, _effs = info
+                bucket = nutrient_index.setdefault(item, {"categories": set(), "nutrients": set()})
+                bucket["categories"].add(category)
+                bucket["nutrients"].update(rich)
+            ordered = sorted(set(ingredients))
+            for index, left in enumerate(ordered):
+                for right in ordered[index + 1:]:
+                    key = (left, right) if left < right else (right, left)
+                    pair_counts[key] = pair_counts.get(key, 0) + 1
+
+        food_rows = [
+            {
+                "food_key": f"{DATASET}|ingredient|{name}",
+                "name": name,
+                "categories": sorted(value["categories"]),
+                "nutrients": sorted(value["nutrients"]),
+            }
+            for name, value in nutrient_index.items()
+        ]
+        for start in range(0, len(food_rows), batch_size):
+            self._execute(
+                """
+                UNWIND $rows AS row
+                MERGE (food:FotileIngredient {key: row.food_key})
+                SET food.dataset = $dataset, food.name = row.name
+                FOREACH (categoryName IN row.categories |
+                    MERGE (category:FotileFoodCategory {key: $dataset + '|food-category|' + categoryName})
+                    SET category.dataset = $dataset, category.name = categoryName
+                    MERGE (food)-[rel:BELONGS_TO]->(category)
+                    SET rel.dataset = $dataset)
+                FOREACH (nutrientName IN row.nutrients |
+                    MERGE (nutrient:FotileNutrient {key: $dataset + '|nutrient|' + nutrientName})
+                    SET nutrient.dataset = $dataset, nutrient.name = nutrientName
+                    MERGE (food)-[rel:RICH_IN]->(nutrient)
+                    SET rel.dataset = $dataset)
+                """,
+                {"dataset": DATASET, "rows": food_rows[start:start + batch_size]},
+            )
+
+        # 食物 -宜搭配-> 食物（同现 ≥ PAIR_MIN 次）
+        pair_min = 20
+        pair_rows = [
+            {"left": f"{DATASET}|ingredient|{a}", "right": f"{DATASET}|ingredient|{b}", "weight": count}
+            for (a, b), count in pair_counts.items() if count >= pair_min
+        ]
+        for start in range(0, len(pair_rows), batch_size):
+            self._execute(
+                """
+                UNWIND $rows AS row
+                MATCH (left:FotileIngredient {key: row.left})
+                MATCH (right:FotileIngredient {key: row.right})
+                MERGE (left)-[rel:PAIR_WITH]->(right)
+                SET rel.dataset = $dataset, rel.weight = row.weight
+                """,
+                {"dataset": DATASET, "rows": pair_rows[start:start + batch_size]},
+            )
+
+        # 菜谱 -> 症状（宜用 / 忌用 / 限制）、菜谱 -> 食物图片
+        recipe_rows = []
+        for recipe in self.repository.recipes:
+            ontology = recipe.ontology or {}
+            ingredients = ontology.get("ingredients") or []
+            restricted: list[str] = []
+            efficacies = set(ontology.get("efficacies", []))
+            nutrients = set(ontology.get("nutrients", []))
+            taboo = set(ontology.get("taboo_symptoms", []))
+            tastes = set(recipe.taste_tags)
+            # 限制 = 不构成禁忌但需控量。两条口径都要求同时命中「营养信号 + 口味/主食占比」，
+            # 否则只要含钠就把整本菜谱挂上高血压，限制边会失去区分度。
+            if "钠" in nutrients and "低钠" not in efficacies and {"咸", "辣"} & tastes and "高血压" not in taboo:
+                restricted.append("高血压")
+            if "碳水化合物" in nutrients and "控糖" not in efficacies and "糖尿病" not in taboo:
+                if ingredients:
+                    staple = sum(1 for item in ingredients if (lookup(item) or (None,))[0] == "谷薯类")
+                    if staple / len(ingredients) >= 0.34:
+                        restricted.append("糖尿病")
+            recipe_rows.append({
+                "recipe_key": f"{DATASET}|recipe|{recipe.recipe_id}",
+                "ingredients": [f"{DATASET}|ingredient|{item}" for item in ingredients],
+                "suitable": ontology.get("suitable_symptoms", []),
+                "taboo": ontology.get("taboo_symptoms", []),
+                "restricted": sorted(set(restricted)),
+                "image_key": f"{DATASET}|food-image|{recipe.recipe_id}",
+                "image_alt": recipe.name,
+                "has_local_image": bool(getattr(recipe, "local_image", None)),
+            })
+
+        for start in range(0, len(recipe_rows), batch_size):
+            self._execute(
+                """
+                UNWIND $rows AS row
+                MATCH (recipe:FotileRecipe {key: row.recipe_key})
+                FOREACH (foodKey IN row.ingredients |
+                    MERGE (food:FotileIngredient {key: foodKey})
+                    MERGE (recipe)-[rel:CONTAINS]->(food)
+                    SET rel.dataset = $dataset)
+                FOREACH (name IN row.suitable |
+                    MERGE (symptom:FotileSymptom {key: $dataset + '|symptom|' + name})
+                    SET symptom.dataset = $dataset, symptom.name = name, symptom.kind = 'SUITABLE'
+                    MERGE (recipe)-[rel:SUITABLE_FOR_FOOD]->(symptom)
+                    SET rel.dataset = $dataset)
+                FOREACH (name IN row.taboo |
+                    MERGE (symptom:FotileSymptom {key: $dataset + '|symptom|' + name})
+                    SET symptom.dataset = $dataset, symptom.name = name, symptom.kind = 'TABOO'
+                    MERGE (recipe)-[rel:TABOO_FOR_FOOD]->(symptom)
+                    SET rel.dataset = $dataset)
+                FOREACH (name IN row.restricted |
+                    MERGE (symptom:FotileSymptom {key: $dataset + '|symptom|' + name})
+                    SET symptom.dataset = $dataset, symptom.name = name, symptom.kind = 'RESTRICTED'
+                    MERGE (recipe)-[rel:RESTRICTED_FOR]->(symptom)
+                    SET rel.dataset = $dataset)
+                MERGE (image:FotileFoodImage {key: row.image_key})
+                SET image.dataset = $dataset, image.alt = row.image_alt,
+                    image.has_local = row.has_local_image
+                MERGE (recipe)-[rel:HAS_IMAGE]->(image)
+                SET rel.dataset = $dataset
+                """,
+                {"dataset": DATASET, "rows": recipe_rows[start:start + batch_size]},
+            )
+        return {"foods": len(food_rows), "pairs": len(pair_rows), "recipes": len(recipe_rows),
+                "efficacy_terms": len(EFFICACIES)}
 
     def sync_recipe(self, recipe: Recipe) -> dict[str, Any]:
         """Incrementally project one approved recipe without rebuilding the graph."""

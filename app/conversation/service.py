@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -43,7 +44,7 @@ from app.conversation.validation import CurrentMenuValidator, FinalConstraintVal
 from app.core import AllergenValidator, Recipe, RecipeRepository
 from app.llm import LLMParseResult, LLMProvider, LLMRequiredError, LocalRuleFallbackProvider
 from app.optimization import SharedIngredientOptimizer
-from app.planner.composer import MenuComposer
+from app.planner.composer import MenuComposer, _main_family
 from app.planner.dish_profile import COURSE_LABELS, DishProfileBook
 from app.planner.structure import (
     DINNER_FORBIDDEN_COURSES,
@@ -100,10 +101,13 @@ class ConversationAgentService:
         self.composer = MenuComposer(self.book)
         self._idempotency: dict[tuple[str, str], dict[str, Any]] = {}
         self._idempotency_lock = threading.RLock()
+        self._langdiet: Any | None = None
+        self._langdiet_lock = threading.Lock()
 
     def turn(self, conversation_id: str, profile: dict[str, Any], message: str, dish_count: int | None = None,
              client_message_id: str | None = None,
-             remove_constraint_id: str | None = None) -> dict[str, Any]:
+             remove_constraint_id: str | None = None,
+             intent_override: "ConversationIntent | None" = None) -> dict[str, Any]:
         turn_started = time.perf_counter()
         # The raw sentence decides whether a breakfast form like 包子 is legitimately requested.
         self._current_message = message or ""
@@ -125,7 +129,12 @@ class ConversationAgentService:
         state_before = state_checkpoint.dump()
         old_ids = list(state.current_menu)
         old_menu = self._recipes(old_ids)
-        intent = self.parser.parse(message, old_menu, bool(old_ids))
+        # LangChain 编排层可以先行给出意图（含规则/模型路由与升级统计）。
+        # 传入 override 时跳过本层解析，但**保留** LangDiet 仲裁——它只在
+        # 本地规则判成 CLARIFY 时介入，是独立的一道兜底，不能因为换了编排就丢掉。
+        intent = intent_override if intent_override is not None else self.parser.parse(
+            message, old_menu, bool(old_ids))
+        intent = self._arbitrate_with_langdiet(intent, message, old_menu, bool(old_ids))
         semantic_analysis: dict[str, Any] | None = None
         semantic_metrics: dict[str, float | None] = {"llm_ttft_ms": None, "llm_total_ms": 0.0}
         semantic_error: str | None = None
@@ -223,13 +232,16 @@ class ConversationAgentService:
             # 用户上一轮已经定下的菜数，不能因为追问一句"第二道换成鱼"就翻倍。
             state.dish_count = previous_count
         elif dish_count:
-            # 调用方明确点名了菜数（比赛接口的 dish_count）就得按它来，
-            # 不能被"一个人默认四道"的餐盘规则顶掉。
             state.dish_count = max(2, min(12, int(dish_count)))
         else:
             state.dish_count = max(2, structured_target)
         if state.dish_count > 12:
             state.dish_count = 12
+        if people >= 5 and not intent.dish_count:
+            # 五六个人就是一桌席面，不是"一个人四道菜"的放大版。无论这个菜数是
+            # 上一轮留下的还是接口默认的，都要按"人数 + 1"撑起来，
+            # 否则六个人端三道菜上来，人数改了等于没改。
+            state.dish_count = max(state.dish_count, min(12, people + 1))
         # “四道菜一个汤”里的 4 是菜数，汤要另算；按蓝图总数校正。
         blueprint_total = sum(int(value) for value in (state.menu_blueprint or {}).values())
         if blueprint_total:
@@ -259,7 +271,7 @@ class ConversationAgentService:
                 invalid.add(recipe.recipe_id)
             seen_old_names.add(normalized_name)
         if state.max_total_time_minutes is not None and old_menu:
-            total_cap = state.max_total_time_minutes - max(0, (state.dish_count or len(old_menu)) - 1) * 3
+            total_cap = state.max_total_time_minutes - max(0, self._effective_dish_count(state) - 1) * 3
             invalid.update(x.recipe_id for x in old_menu if x.estimated_cooking_time > total_cap)
         invalid.update(state.rejected_recipe_ids)
         invalid.update(self._intent_targets(intent, old_menu))
@@ -292,18 +304,53 @@ class ConversationAgentService:
                 invalid.add(self._replacement_slot(old_menu, intent, state))
         candidate_ids = self._filter_dish_group_candidates(candidate_ids, old_menu, invalid, state)
         candidate_ids = self._filter_cardinality_candidates(candidate_ids, old_menu, invalid, state)
-        new_ids, diff = self.planner.patch(old_ids, candidate_ids, invalid, state.dish_count)
-        if not old_ids:
+        patched_ids, diff = self.planner.patch(old_ids, candidate_ids, invalid, state.dish_count)
+        new_ids = self._refill_vacated_roles(old_ids, patched_ids, candidate_ids, invalid, state)
+        if new_ids != patched_ids:
+            # 补位换过人，差额要按最终菜单重算，否则接口回的"换了哪几道"是错的。
+            _, diff = self.planner.patch(old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count)
+        # 用户明确要求"食材共用"时，记下达成度最高的那一版菜单：
+        # 后面的营养补位、约束修补各自只看自己那一维，很容易把好不容易凑起来的
+        # 共用关系换散（四道菜各买各的）。最后一步用这份快照兜回来。
+        shared_snapshot: list[str] | None = None
+        # 时间骤然收紧到十分钟级时，旧菜单里那几道菜不可能按时做完，
+        # 局部替换只会把它们换成更快但更不像早餐的东西，所以直接重排。
+        def too_slow(recipe_id: str) -> bool:
+            recipe = self.repository.get(recipe_id)
+            limit = state.max_total_time_minutes or 0
+            return recipe is not None and (recipe.estimated_cooking_time or 0) > limit
+
+        squeezed = (state.max_total_time_minutes is not None
+                    and state.max_total_time_minutes <= 15
+                    and bool(old_ids)
+                    and not state.menu_blueprint
+                    and any(too_slow(recipe_id) for recipe_id in old_ids))
+        if not old_ids or squeezed:
             new_ids = self._select_initial(candidate_ids, state, profile)
             diff = self.planner.patch([], candidate_ids, set(), state.dish_count)[1]
-        elif group_mode and "SHARED_INGREDIENTS" in state.style_preferences:
+        elif "SHARED_INGREDIENTS" in state.style_preferences:
+            # 用户说了"食材尽量共用"就该真去优化，不能只在团餐模式下才做——
+            # 单人对话里说"鱼和鸡翅二选一、食材共用"同样是一句明确要求。
+            # 检索池常常只有几十道互不相干的菜，共享优化无从下手；
+            # 再补一层过了档案校验的全库菜，让"共用"真的有东西可选。
+            shared_pool = list(self._recipes(candidate_ids[:300]))
+            known_ids = {recipe.recipe_id for recipe in shared_pool}
+            shared_pool += [recipe for recipe in self._allowed_recipes(
+                [item for item in self.repository.recipes
+                 if RecommendationEligibilityPolicy.is_recommendable(item)],
+                profile, state, cap=400) if recipe.recipe_id not in known_ids]
             improved = self._improve_shared_ingredient_coverage(
-                self._recipes(new_ids), self._recipes(candidate_ids[:500])
+                self._recipes(new_ids), shared_pool,
+                self._taste_protected_ids(self._recipes(new_ids), state),
             )
             improved_ids = [recipe.recipe_id for recipe in improved]
             if improved_ids != new_ids:
                 reuse_replacements = set(new_ids) - set(improved_ids)
                 new_ids, diff = self.planner.patch(new_ids, improved_ids, reuse_replacements, state.dish_count)
+            # 一道一道地换有时候换不出结果：四道菜里只换一道，剩下三道照样各买各的。
+            # 这时按"共用食材"重新组一次桌，只有确实更好才采用——不达标就维持原样。
+            new_ids = self._replan_for_shared_ingredients(new_ids, candidate_ids, state, profile)
+            shared_snapshot = list(new_ids)
         if self._table_nutrition_guard(state) is not None:
             # 用户自己定的"面 + 小菜"结构不参与"补蛋白补蔬菜"的重排：
             # 那样会把那碟小菜换成一道肉，结构就散了。
@@ -355,6 +402,12 @@ class ConversationAgentService:
         if guarded_ids != new_ids:
             new_ids = guarded_ids
             _, diff = self.planner.patch(old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count)
+        if shared_snapshot:
+            new_ids = self._keep_best_shared_menu(
+                new_ids, shared_snapshot, profile, state,
+                self._recipes([recipe_id for recipe_id in candidate_ids[:800]
+                               if recipe_id not in invalid]),
+            )
         final_validation = self.final_validator.validate(self._recipes(new_ids), profile, state)
         if not self._hard_commit_passed(final_validation):
             rollback_state = copy.deepcopy(state_checkpoint)
@@ -397,6 +450,14 @@ class ConversationAgentService:
                     diff.keep, diff.remove, diff.add, new_ids)
         response = self._response(conversation_id, profile, message, state, intent, old_ids, new_ids, pool_result, state_before,
                                   menu_validation.model_dump(mode="json"))
+        unmet = (final_validation.get("member_constraints") or {}).get("checks") or {}
+        if unmet.get("spicy_option") is False:
+            # 需求记下了、菜也上了，只是这桌偏清淡没辣菜。如实说一句，
+            # 比回滚后让用户重说一遍"一个人想吃辣"有用。
+            note = "这桌按健康档案配得偏清淡，还没上辣菜；需要的话我给想吃辣的那位单独加一道。"
+            base = str(response.get("assistant_message") or "").strip()
+            response["assistant_message"] = note if "成员口味" in base else f"{base} {note}".strip()
+            response["reason_codes"] = list(response.get("reason_codes") or []) + ["MEMBER_TASTE_PARTIAL"]
         response["menu_edit_distance"] = edit_distance.model_dump(mode="json")
         response["reason_codes"] = edit_distance.reason_codes
         response["commit_status"] = "COMMITTED"
@@ -438,6 +499,63 @@ class ConversationAgentService:
             "participant_count": state.people_count,
             "participant_contexts": state.participant_contexts,
         }
+
+    # ------------------------------------------------------------------ LangDiet-Qwen
+    @property
+    def langdiet(self) -> Any | None:
+        """LangDiet-Qwen 单例。词典编译约 0.3s，必须复用。
+
+        是否启用模型兜底由 ``LANGDIET_LLM_FALLBACK=1`` 控制：默认只跑规则链 + 实体词典，
+        交互链路的延迟和云端额度都不受影响。
+        """
+        if os.getenv("LANGDIET_ENABLED", "1").strip().lower() in {"0", "false", "no"}:
+            return None
+        if self._langdiet is None:
+            with self._langdiet_lock:
+                if self._langdiet is None:
+                    try:
+                        from app.langdiet import LangDietQwen
+
+                        enable_llm = os.getenv("LANGDIET_LLM_FALLBACK", "0").strip().lower() in {
+                            "1", "true", "yes",
+                        }
+                        self._langdiet = LangDietQwen.from_repository(
+                            self.repository, enable_llm=enable_llm,
+                        )
+                    except Exception:  # noqa: BLE001 - 词典编译失败不应影响主链路
+                        logger.warning("langdiet_init_failed", exc_info=True)
+                        return None
+        return self._langdiet
+
+    def _arbitrate_with_langdiet(self, intent: ConversationIntent, message: str,
+                                 current_menu: list[Recipe], has_plan: bool) -> ConversationIntent:
+        """本地规则判成「要澄清」时，交给 LangDiet-Qwen 再判一次。
+
+        只做加法：仅当本地规则给出 CLARIFY 且 LangDiet 有明确结论时才改写。
+        本地规则已有结论的轮次一律不动，避免把已经验证过的链路改坏。
+        """
+        if intent.action is not IntentAction.CLARIFY or intent.needs_clarification:
+            return intent
+        model = self.langdiet
+        if model is None:
+            return intent
+        try:
+            result = model.recognize(message)
+        except Exception:  # noqa: BLE001
+            return intent
+        if result.intent is IntentAction.CLARIFY or result.confidence < 0.9:
+            return intent
+        # 已有菜单时，「发起配餐」语义上等于「在当前菜单上追加/调整」
+        action = result.intent
+        if has_plan and action is IntentAction.INITIAL_PLAN:
+            action = IntentAction.ADD_CONSTRAINT
+        logger.info("langdiet_arbitration", extra={"from": "CLARIFY", "to": action.value,
+                                                   "confidence": result.confidence})
+        return intent.model_copy(update={
+            "action": action,
+            "target_scope": TargetScope.MENU if current_menu else intent.target_scope,
+            "confidence": max(intent.confidence, result.confidence),
+        })
 
     def _merge_semantic_intent(self, local: ConversationIntent, parsed: LLMParseResult,
                                current_menu: list[Recipe], has_plan: bool, message: str = "") -> ConversationIntent:
@@ -1242,13 +1360,20 @@ class ConversationAgentService:
             not any(item.get("type") in blocking_types for item in dish.get("violations", []))
             for dish in validation.get("dish_results", [])
         )
+        member = validation.get("member_constraints", {}) or {}
+        member_checks = member.get("checks", {}) or {}
+        # "桌上没有辣菜给想吃辣的那位"只是口味没照顾全，不该把整轮对话回滚掉——
+        # 回滚会连"一个人想吃辣"这句要求一起丢掉，用户再说一遍还是一样。
+        # 真正必须拦的是"有人一点辣都不碰，桌上却全是辣菜"。这一条由
+        # restricted_member_option 表达，它在家人明确忌辣时才出现。
+        member_blocked = member_checks.get("restricted_member_option") is False
         return bool(
             hard_dishes_pass
             and validation.get("recommendation_eligibility_passed", True)
             and validation.get("count_constraints_passed", True)
             and validation.get("dish_count_passed", True)
             and validation.get("menu_blueprint", {}).get("passed", True)
-            and validation.get("member_constraints", {}).get("passed", True)
+            and not member_blocked
             and validation.get("total_time_passed", True)
         )
 
@@ -1345,10 +1470,24 @@ class ConversationAgentService:
             return True
         return course in requested
 
+    @staticmethod
+    def _effective_dish_count(state: ConversationState) -> int:
+        """这一轮实际会端几道菜。
+
+        "十分钟弄好"时三道菜必然凑不出蛋白，只能在组菜阶段降到两道；
+        但候选过滤发生在这之前，如果还按三道扣并行时间（10-2×3=4 分钟），
+        连 5 分钟的蒸蛋都会被提前筛掉，最后只剩现成点心。
+        """
+        count = state.dish_count or 3
+        limit = state.max_total_time_minutes
+        if limit and limit <= 15 and count > 2 and not state.menu_blueprint:
+            return 2
+        return count
+
     def _rank_candidates(self, ids: list[str], intent: ConversationIntent, state: ConversationState,
                          profile: dict[str, Any]) -> list[str]:
         recipes = self._recipes(ids)
-        total_cap = (state.max_total_time_minutes - max(0, (state.dish_count or 1) - 1) * 3
+        total_cap = (state.max_total_time_minutes - max(0, self._effective_dish_count(state) - 1) * 3
                      if state.max_total_time_minutes is not None else None)
         condiment_suffixes = ("酱", "蘸料", "调味汁", "油醋汁", "辣椒油")
         specifically_requested = set(intent.include_ingredients) | set(state.desired_ingredients)
@@ -1411,8 +1550,13 @@ class ConversationAgentService:
             if "NOODLE" in state.desired_dish_types and RecommendationEligibilityPolicy.is_noodle(recipe): value += 12
             if "SIDE_DISH" in state.desired_dish_types and RecommendationEligibilityPolicy.is_side_dish(recipe): value += 6
             if state.available_ingredients:
-                value += 3 * sum(self.recommender._has_ingredient(recipe, x) for x in state.available_ingredients)
-                value -= sum(not self.recommender._has_ingredient(recipe, x) for x in state.available_ingredients)
+                matched = sum(self.recommender._has_ingredient(recipe, x) for x in state.available_ingredients)
+                value += 18 * matched
+                # 现有食材全用上的菜是"真的能立刻做"，额外加成；
+                # 一样都用不上的菜要明确压下去，否则"优先用现有食材"只是嘴上说说。
+                value += 15 if matched == len(state.available_ingredients) else 0
+                if not matched:
+                    value -= 10
             if state.meal_type:
                 value += 30 if state.meal_type in recipe.meal_tags else (2 if not recipe.meal_tags else -30)
             value += 40 * sum(
@@ -1576,6 +1720,12 @@ class ConversationAgentService:
                         profile: dict[str, Any] | None = None) -> list[str]:
         """按餐桌结构组菜：几个荤菜、几个素菜、一个汤，而不是按相关性凑够数量。"""
         count = state.dish_count or 3
+        # "十分钟弄好"却要三道菜，能对上的只有现成点心：蒸饺、烧麦、葱油饼端上来，
+        # 一顿早餐一个蛋白都没有。时间紧到这一步，宁可少上一道，也要保证有主食有蛋白。
+        count = self._effective_dish_count(state)
+        time_limit = state.max_total_time_minutes
+        if time_limit and count != (state.dish_count or 3):
+            state.dish_count = count
         candidates = self._structural_pool(candidate_ids)
         if "MEMBER_NO_SPICY" in state.member_constraints and "MEMBER_SPICY" not in state.member_constraints:
             # 只有人不能吃辣、没人要吃辣时，整桌就按不辣配。桌上有小孩时，
@@ -1595,12 +1745,23 @@ class ConversationAgentService:
             covered |= self.qualitative_nutrition.categories(recipe)
         cannot_fill = len(allowed) < count + 2 or bool({"STAPLE", "PROTEIN", "VEGETABLE"} - covered)
         if cannot_fill:
-            # 冰箱里只剩两三样时，严格"只能用现有食材"根本配不出一桌。
-            # 这时降级成"优先用现有食材"、把菜数收到能做出来的数量，比直接让用户重说一遍有用。
             if state.ingredient_policy == "ONLY_AVAILABLE":
-                state.ingredient_policy = "PREFER_AVAILABLE"
-            count = max(2, min(count, len(allowed) or count))
-            state.dish_count = count
+                # 用户说的是"只能用这些"，那就不能偷偷放宽成"优先使用"再端上一桌用不到的菜来凑数。
+                # 正确做法是：菜单只从真正做得出来的菜里组，缺口交给校验层如实说明还缺哪一样，
+                # 由 formatter 问一句"要不要允许补充一种常见食材"。
+                candidates = list(allowed)
+                if not candidates:
+                    return []
+                count = max(2, min(count, len(allowed)))
+                state.dish_count = count
+            else:
+                # 只是"优先用现有食材"时不必收窄菜数，但要把做得出来的菜顶到最前面，
+                # 否则"优先"在结构组菜里形同虚设（用户明说了冰箱里有什么，端上来的菜却一样没用）。
+                order = {recipe.recipe_id: index for index, recipe in enumerate(allowed)}
+                candidates = sorted(candidates, key=lambda recipe: order.get(recipe.recipe_id, len(order)))
+                # 池子撑不起这么多道菜时按实际能做出来的数量收，别硬凑（夜宵这类窄场景尤其如此）。
+                count = max(2, min(count, len(allowed) or count))
+                state.dish_count = count
         pinned: list[Recipe] = []
         for ingredient in sorted(state.desired_ingredients):
             match = next((recipe for recipe in allowed
@@ -1784,6 +1945,205 @@ class ConversationAgentService:
         selected_ids = {recipe.recipe_id for recipe in selected[:count]}
         return [recipe_id for recipe_id in candidate_ids if recipe_id in selected_ids][:count]
 
+    # ------------------------------------------------------------------ 角色守恒
+    # 一桌饭里每道菜都有"干什么用的"：主食管饱、荤菜管蛋白、素菜管纤维、汤管汤。
+    # 局部替换（约束收紧、点名换菜）最容易出的事故是角色错位——
+    # 用户把总时长压到 45 分钟后那碗 50 分钟的焖饭必须换掉，但换进来的还得是主食。
+    # 这一桌的"饭"要靠这些形态：米饭、面条、粥、包子、饺子、饼、面包。
+    # 南瓜、土豆只是配料里出现了薯类，不能算这一桌有饭——「蒸秋季时蔬」顶不了主食的位。
+    GRAIN_COURSES: frozenset[str] = frozenset(
+        {"RICE", "NOODLE", "PORRIDGE", "BUN", "DUMPLING", "FLATBREAD", "BREAD"}
+    )
+
+    def _slot_role(self, recipe: Recipe) -> str:
+        course = self.book.of(recipe).course
+        if course in self.GRAIN_COURSES:
+            return "STAPLE"
+        if course in {"SOUP", "COLD"}:
+            return course
+        if course == "VEG_SIDE":
+            return "VEG_SIDE"
+        return "MEAT_MAIN" if self._animal_ingredient_evidence(recipe) else "VEG_SIDE"
+
+    def _refill_vacated_roles(self, old_ids: list[str], new_ids: list[str],
+                              candidate_ids: list[str], invalid_ids: set[str],
+                              state: ConversationState) -> list[str]:
+        """被约束顶掉的菜，按它原来的角色补位。
+
+        按候选顺序随便补一道就会补进"蒜蓉炒虾球"——桌上一碗饭都没有，后面的护栏
+        只能拿唯一的素菜去换主食，最后变成两道荤菜加一碗饭，用户要的"食材共用"、
+        "有荤有素"全丢了。
+        """
+        vacated = [self.repository.get(recipe_id) for recipe_id in old_ids if recipe_id in invalid_ids]
+        vacated = [recipe for recipe in vacated if recipe is not None]
+        kept = [recipe_id for recipe_id in new_ids if recipe_id in old_ids]
+        added = [recipe_id for recipe_id in new_ids if recipe_id not in old_ids]
+        if not vacated or not added:
+            return new_ids
+        needed: dict[str, int] = {}
+        for recipe in vacated:
+            role = self._slot_role(recipe)
+            needed[role] = needed.get(role, 0) + 1
+        kept_recipes = [recipe for recipe in (self.repository.get(x) for x in kept) if recipe is not None]
+        kept_core = {ingredient for recipe in kept_recipes
+                     for ingredient in SharedIngredientOptimizer.core_ingredients(recipe)}
+        # 把刚才那碗菜顶掉的理由，同样适用于它的替补：超过时长的候选不能再选回来。
+        caps = [30] if "LOW_COMPLEXITY" in state.style_preferences else []
+        if state.max_dish_time_minutes:
+            caps.append(int(state.max_dish_time_minutes))
+        if state.max_total_time_minutes:
+            caps.append(max(1, int(state.max_total_time_minutes) - max(0, len(new_ids) - 1) * 3))
+        time_cap = min(caps) if caps else None
+        dishes = {"DESSERT", "BEVERAGE", "PASTRY", "OTHER"}
+        skipped = set(invalid_ids) | set(state.rejected_recipe_ids) | set(new_ids)
+        pool: list[Recipe] = []
+        candidate_rank: dict[str, int] = {}
+        for recipe_id in candidate_ids:
+            if recipe_id in skipped:
+                continue
+            recipe = self.repository.get(recipe_id)
+            if recipe is None or RecommendationEligibilityPolicy.is_recommendable(recipe) is False:
+                continue
+            if self.book.of(recipe).course in dishes:
+                continue
+            if time_cap is not None and (recipe.estimated_cooking_time or 0) > time_cap:
+                continue
+            candidate_rank[recipe_id] = len(candidate_rank)
+            pool.append(recipe)
+
+        def shared_with_kept(recipe: Recipe) -> int:
+            return len(SharedIngredientOptimizer.core_ingredients(recipe) & kept_core)
+
+        def best_for(role: str, exclude: set[str]) -> Recipe | None:
+            options = [recipe for recipe in pool
+                       if self._slot_role(recipe) == role and recipe.recipe_id not in exclude]
+            if not options:
+                return None
+            # 同角色里优先挑能和留下的菜共用主料的那道——省一次采购，也更像一桌菜。
+            return max(options, key=lambda recipe: (
+                shared_with_kept(recipe), -candidate_rank[recipe.recipe_id],
+            ))
+
+        assigned: list[str] = []
+        pending: list[str] = []
+        for recipe_id in added:
+            recipe = self.repository.get(recipe_id)
+            role = self._slot_role(recipe) if recipe is not None else None
+            if role and needed.get(role, 0) > 0:
+                needed[role] -= 1
+                # 角色对上了也未必是最好的那道：换进来的米饭如果不如另一碗焖饭
+                # 能跟主菜共用土豆，就该换成焖饭——用户要的是"食材共用"，不是"有碗饭"。
+                better = best_for(role, set(new_ids) | set(assigned) | {recipe_id})
+                if better is not None and shared_with_kept(better) > shared_with_kept(recipe):
+                    assigned.append(better.recipe_id)
+                else:
+                    assigned.append(recipe_id)
+            else:
+                pending.append(recipe_id)
+        for recipe_id in pending:
+            wanted = [role for role, count in needed.items() if count > 0]
+            if not wanted:
+                assigned.append(recipe_id)
+                continue
+            options = [recipe for recipe in pool if self._slot_role(recipe) in wanted
+                       and recipe.recipe_id not in assigned and recipe.recipe_id not in new_ids]
+            if not options:
+                assigned.append(recipe_id)
+                continue
+            best = max(options, key=lambda recipe: (
+                shared_with_kept(recipe), -candidate_rank[recipe.recipe_id],
+            ))
+            needed[self._slot_role(best)] -= 1
+            assigned.append(best.recipe_id)
+        return kept + assigned
+
+    def _taste_protected_ids(self, menu: list[Recipe], state: ConversationState) -> set[str]:
+        """桌上唯一的辣菜（或唯一的清淡菜）不能被"食材共用"换走。
+
+        两个人一个吃辣一个不吃辣，优化共用食材时把那道辣菜换掉，
+        结果就是这桌饭谁都没照顾到——用户提的第一条要求比省一趟采购更重要。
+        """
+        protected: set[str] = set()
+        if "MEMBER_SPICY" in state.member_constraints:
+            spicy = [recipe for recipe in menu if not self.current_validator.spicy.evaluate(recipe)[0]]
+            if len(spicy) == 1:
+                protected.add(spicy[0].recipe_id)
+        if "MEMBER_NO_SPICY" in state.member_constraints:
+            mild = [recipe for recipe in menu if self.current_validator.spicy.evaluate(recipe)[0]]
+            if len(mild) == 1:
+                protected.add(mild[0].recipe_id)
+        return protected
+
+    def _keep_best_shared_menu(self, new_ids: list[str], snapshot: list[str],
+                               profile: dict[str, Any], state: ConversationState,
+                               candidates: list[Recipe]) -> list[str]:
+        """别让后面的补位把"食材共用"换散。
+
+        营养补位和约束修补各自只看自己那一维：一道菜换掉，共用关系就断一条。
+        用户明确说了"不想分开做两套"，最后就用达成度更高的那一版，
+        前提是它自己也得过关（硬约束、有主食、菜数不变）。
+        """
+        current = SharedIngredientOptimizer.reuse_coverage(self._recipes(new_ids))["coverage"]
+        if current >= .60:
+            return new_ids
+        best = SharedIngredientOptimizer.reuse_coverage(self._recipes(snapshot))["coverage"]
+        if best <= current:
+            return new_ids
+        if state.dish_count and len(snapshot) != len(new_ids):
+            return new_ids
+        recipes = self._recipes(snapshot)
+        if not any(is_primary_staple(recipe) for recipe in recipes):
+            return new_ids
+        if state.meal_type not in {"早餐", "夜宵"}:
+            courses = {self.book.of(recipe).course for recipe in recipes}
+            if "MEAT_MAIN" not in courses or not courses & {"VEG_SIDE", "COLD", "SOUP"}:
+                return new_ids
+        if not self.current_validator.validate(recipes, profile, state).passed:
+            return new_ids
+        # 单菜校验过关还不够：成员口味、总时长、二选一这些是整桌口径的约束。
+        # 差一口就现场补一道（只动最少的那一处），补完还不行才放弃。
+        if not self.final_validator.validate(recipes, profile, state).get("all_passed"):
+            repaired = self._repair_menu_constraints(recipes, candidates, state, profile)
+            if (self.final_validator.validate(repaired, profile, state).get("all_passed")
+                    and SharedIngredientOptimizer.reuse_coverage(repaired)["coverage"] > current):
+                return [recipe.recipe_id for recipe in repaired]
+            return new_ids
+        return list(snapshot)
+
+    def _replan_for_shared_ingredients(self, new_ids: list[str], candidate_ids: list[str],
+                                       state: ConversationState,
+                                       profile: dict[str, Any]) -> list[str]:
+        """「食材尽量共用」单道替换换不动时，整桌按共用重新组一次。
+
+        单道替换只在一个位子上做文章：四道菜里换掉一道，另外三道照样各买各的，
+        覆盖率永远上不去。只有确实更省采购、又没破坏这桌饭的结构时才采用。
+        """
+        current = self._recipes(new_ids)
+        if len(current) < 3 or state.menu_blueprint:
+            return new_ids
+        covered = SharedIngredientOptimizer.reuse_coverage(current)["coverage"]
+        if covered >= .60:
+            return new_ids
+        replanned_ids = self._select_initial(candidate_ids, state, profile)
+        if not replanned_ids or set(replanned_ids) == set(new_ids):
+            return new_ids
+        replanned = self._recipes(replanned_ids)
+        if len(replanned) < len(current):
+            return new_ids
+        if SharedIngredientOptimizer.reuse_coverage(replanned)["coverage"] <= covered:
+            return new_ids
+        if not any(is_primary_staple(recipe) for recipe in replanned):
+            return new_ids
+        if state.meal_type not in {"早餐", "夜宵"}:
+            courses = {self.book.of(recipe).course for recipe in replanned}
+            if "MEAT_MAIN" not in courses or not courses & {"VEG_SIDE", "COLD", "SOUP"}:
+                return new_ids
+        if not self.current_validator.validate(replanned, profile, state).passed:
+            return new_ids
+        if not self.final_validator.validate(replanned, profile, state).get("all_passed"):
+            return new_ids
+        return replanned_ids
+
     def _improve_nutrition_structure(self, selected: list[Recipe], candidates: list[Recipe],
                                      protected_ids: set[str] | None = None) -> list[Recipe]:
         """Replace only redundant dishes needed to cover staple, protein and vegetables."""
@@ -1791,6 +2151,10 @@ class ConversationAgentService:
         if not selected:
             return selected
         candidate_order = {recipe.recipe_id: index for index, recipe in enumerate(candidates)}
+        # 营养结构优化只该"用药膳换药膳"，不能把一道汤换成甜品：用户点的是"四菜一汤"，
+        # 汤被替换成芝麻汤圆，桌上就既没有汤、还多了一道甜品。
+        non_dish = {"DESSERT", "BEVERAGE", "PASTRY", "OTHER"}
+        soup_count = sum(1 for recipe in selected if self.book.of(recipe).course == "SOUP")
         for _ in range(len(self.qualitative_nutrition.required_categories)):
             current = self.qualitative_nutrition.evaluate(selected)
             if current["balanced"]:
@@ -1801,8 +2165,19 @@ class ConversationAgentService:
                 if protected_ids and old.recipe_id in protected_ids:
                     continue
                 old_is_meat = bool(self._animal_ingredient_evidence(old))
+                old_course = self.book.of(old).course
                 for candidate in candidates[:300]:
                     if candidate in selected:
+                        continue
+                    candidate_course = self.book.of(candidate).course
+                    if candidate_course in non_dish:
+                        continue
+                    # 主食和菜不能互占位：既不能让唯一的主食被换成菜，
+                    # 也不能让一道饭/饺子顶掉本该是荤菜或素菜的那一位。
+                    if is_primary_staple(old) != is_primary_staple(candidate):
+                        continue
+                    # 整桌唯一的一道汤要保持是汤，不能被换成炒菜或饭。
+                    if old_course == "SOUP" and soup_count <= 1 and candidate_course != "SOUP":
                         continue
                     trial = [candidate if trial_index == index else recipe
                              for trial_index, recipe in enumerate(selected)]
@@ -1989,6 +2364,17 @@ class ConversationAgentService:
             if supporter is not None:
                 add_or_replace(supporter)
 
+        # 补位先补"被丢掉的那个角色"：桌上本来有一碗面，补位却补了一道卤牛肉，
+        # 夜宵就成了两盘肉。先按缺失角色补，补不到再放宽到最后这段。
+        for course in {self.book.of(recipe).course for recipe in selected}:
+            if len(result) >= count:
+                break
+            if any(self.book.of(recipe).course == course for recipe in result):
+                continue
+            extra = next((recipe for recipe in allowed if recipe not in result
+                          and self.book.of(recipe).course == course), None)
+            if extra is not None and group_caps_hold([*result, extra]):
+                result.append(extra)
         for recipe in allowed:
             if len(result) >= count:
                 break
@@ -2173,6 +2559,8 @@ class ConversationAgentService:
             current = SharedIngredientOptimizer.reuse_coverage(selected)
             if current["coverage"] >= target_coverage:
                 break
+            current_structure = (float(self.qualitative_nutrition.evaluate(selected)["structure_score"])
+                                 if len(selected) >= 3 else 0.0)
             reused = set(current["reused_core_ingredients"])
             uncovered_indexes = [
                 index for index, recipe in enumerate(selected)
@@ -2183,17 +2571,34 @@ class ConversationAgentService:
             for index in uncovered_indexes:
                 old = selected[index]
                 old_is_meat = bool(self._animal_ingredient_evidence(old))
+                old_course = self.book.of(old).course
                 other_core = {ingredient for other_index, other in enumerate(selected) if other_index != index
                               for ingredient in SharedIngredientOptimizer.core_ingredients(other)}
-                for candidate in candidates[:120]:
+                for candidate in candidates[:400]:
                     if candidate in selected or bool(self._animal_ingredient_evidence(candidate)) != old_is_meat:
                         continue
+                    # 主食位和菜位不能互换：一碗饭被换成一道菜，整桌就没主食了。
+                    # 菜位之间（素换素、甚至素换荤）仍允许，否则"食材共用"根本优化不动。
+                    if is_primary_staple(old) != is_primary_staple(candidate):
+                        continue
+                    # 共享主料本来就意味着同族，不能一律禁同族，否则覆盖率永远是 0。
+                    # 但两道主料相同的荤菜（两份鱼）仍然不行。
+                    if self._animal_ingredient_evidence(candidate):
+                        family = _main_family(candidate)
+                        if family and any(_main_family(other) == family
+                                          for other_index, other in enumerate(selected)
+                                          if other_index != index and self._animal_ingredient_evidence(other)):
+                            continue
                     shared_count = len(SharedIngredientOptimizer.core_ingredients(candidate) & other_core)
                     if not shared_count:
                         continue
                     trial = [candidate if trial_index == index else recipe
                              for trial_index, recipe in enumerate(selected)]
-                    if len(trial) >= 3 and not self.qualitative_nutrition.evaluate(trial)["balanced"]:
+                    # 不要求"换完必须完全均衡"（那会让共用永远优化不动），
+                    # 只要结构分不下降即可；主食由后面的 ensure_staple / 护栏兜住。
+                    if len(trial) >= 3 and float(
+                            self.qualitative_nutrition.evaluate(trial)["structure_score"]
+                    ) < current_structure:
                         continue
                     coverage = SharedIngredientOptimizer.reuse_coverage(trial)["coverage"]
                     method_loss = len(set(self._dish_methods(old)) - set(self._dish_methods(candidate)))
@@ -2205,6 +2610,8 @@ class ConversationAgentService:
             selected[best[1]] = best[2]
         current = SharedIngredientOptimizer.reuse_coverage(selected)
         if current["coverage"] < target_coverage:
+            current_structure = (float(self.qualitative_nutrition.evaluate(selected)["structure_score"])
+                                 if len(selected) >= 3 else 0.0)
             reused = set(current["reused_core_ingredients"])
             uncovered_indexes = [
                 index for index, recipe in enumerate(selected)
@@ -2215,10 +2622,16 @@ class ConversationAgentService:
             for first_index, second_index in combinations(uncovered_indexes, 2):
                 first_is_meat = bool(self._animal_ingredient_evidence(selected[first_index]))
                 second_is_meat = bool(self._animal_ingredient_evidence(selected[second_index]))
-                first_pool = [recipe for recipe in candidates[:200] if recipe not in selected
-                              and bool(self._animal_ingredient_evidence(recipe)) == first_is_meat]
-                second_pool = [recipe for recipe in candidates[:200] if recipe not in selected
-                               and bool(self._animal_ingredient_evidence(recipe)) == second_is_meat]
+                first_course = self.book.of(selected[first_index]).course
+                second_course = self.book.of(selected[second_index]).course
+                first_staple = is_primary_staple(selected[first_index])
+                second_staple = is_primary_staple(selected[second_index])
+                first_pool = [recipe for recipe in candidates[:400] if recipe not in selected
+                              and bool(self._animal_ingredient_evidence(recipe)) == first_is_meat
+                              and is_primary_staple(recipe) == first_staple]
+                second_pool = [recipe for recipe in candidates[:400] if recipe not in selected
+                               and bool(self._animal_ingredient_evidence(recipe)) == second_is_meat
+                               and is_primary_staple(recipe) == second_staple]
                 for first in first_pool:
                     first_core = SharedIngredientOptimizer.core_ingredients(first)
                     if not first_core:
@@ -2229,9 +2642,23 @@ class ConversationAgentService:
                         shared_count = len(first_core & SharedIngredientOptimizer.core_ingredients(second))
                         if not shared_count:
                             continue
+                        # 换进来的两道不能和留下来的荤菜撞主料，彼此也不能撞。
+                        kept_meat_families = {_main_family(other) for index, other in enumerate(selected)
+                                              if index not in (first_index, second_index)
+                                              and self._animal_ingredient_evidence(other)}
+                        first_family, second_family = _main_family(first), _main_family(second)
+                        if self._animal_ingredient_evidence(first) and first_family in kept_meat_families:
+                            continue
+                        if self._animal_ingredient_evidence(second) and second_family in kept_meat_families:
+                            continue
+                        if (self._animal_ingredient_evidence(first) and self._animal_ingredient_evidence(second)
+                                and first_family and first_family == second_family):
+                            continue
                         trial = [first if index == first_index else second if index == second_index else recipe
                                  for index, recipe in enumerate(selected)]
-                        if len(trial) >= 3 and not self.qualitative_nutrition.evaluate(trial)["balanced"]:
+                        if len(trial) >= 3 and float(
+                                self.qualitative_nutrition.evaluate(trial)["structure_score"]
+                        ) < current_structure:
                             continue
                         coverage = SharedIngredientOptimizer.reuse_coverage(trial)["coverage"]
                         if coverage <= current["coverage"]:

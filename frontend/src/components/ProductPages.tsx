@@ -764,18 +764,40 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
     [start, setStart] = useState(new Date().toISOString().slice(0, 10));
   const [plans, setPlans] = useState<Record<3 | 7, any>>({ 3: null, 7: null }),
     [loading, setLoading] = useState(false),
+    [scenarios, setScenarios] = useState<any[]>([]),
+    [scenarioCode, setScenarioCode] = useState(""),
     [message, setMessage] = useState("");
+  useEffect(() => {
+    api<any>("/api/v1/scenarios")
+      .then((value) => setScenarios(value.items || []))
+      .catch(() => setScenarios([]));
+  }, []);
   const plan = plans[days];
+  const scenario = scenarios.find((item) => item.code === scenarioCode);
   const generate = async () => {
     const selectedDays = days;
     setLoading(true);
     setMessage("");
     try {
-      const created = await api("/api/v1/plans", {
+      const created = await api<any>("/api/v1/plans", {
         method: "POST",
-        body: JSON.stringify({ days: selectedDays, start_date: start, query }),
+        body: JSON.stringify({
+          days: selectedDays,
+          start_date: start,
+          query,
+          scenario_code: scenarioCode || null,
+        }),
       });
       setPlans((current) => ({ ...current, [selectedDays]: created }));
+      const filter = created?.scenario_filter;
+      if (filter?.applied) {
+        setMessage(
+          `已按「${created?.scenario?.name || scenario?.name || "所选场景"}」在三餐候选中排除 ${filter.removed} 道菜谱` +
+            `（剩余 ${filter.candidates_after} 道可选）`,
+        );
+      } else if (filter?.reason) {
+        setMessage(filter.reason);
+      }
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : "生成失败");
     } finally {
@@ -877,6 +899,17 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
             onChange={(e) => setQuery(e.target.value)}
             placeholder="说说口味、时间和场景"
           />
+        </label>
+        <label>
+          <span>膳食场景</span>
+          <select value={scenarioCode} onChange={(e) => setScenarioCode(e.target.value)}>
+            <option value="">不指定（按档案）</option>
+            {scenarios.map((item) => (
+              <option value={item.code} key={item.code}>
+                {item.name}
+              </option>
+            ))}
+          </select>
         </label>
         <button onClick={generate} disabled={loading || !query.trim()}>
           {loading ? <LoaderCircle className="spin" /> : <ChefHat />}
@@ -2417,6 +2450,242 @@ export function AdminImportsPage() {
           ))}
         </section>
       )}
+    </div>
+  );
+}
+
+export function AdminScenariosPage() {
+  const [items, setItems] = useState<any[]>([]),
+    [loading, setLoading] = useState(true),
+    [message, setMessage] = useState("");
+  const load = () => {
+    setLoading(true);
+    api<any>("/api/v1/admin/scenarios")
+      .then((value) => setItems(value.items || []))
+      .catch((reason) => setMessage(reason instanceof Error ? reason.message : "场景读取失败"))
+      .finally(() => setLoading(false));
+  };
+  useEffect(load, []);
+  const update = async (item: any, values: Record<string, any>) => {
+    setMessage("");
+    try {
+      const updated = await api<any>(`/api/v1/admin/scenarios/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(values),
+      });
+      setItems((current) => current.map((row) => (row.id === item.id ? updated : row)));
+      setMessage(`「${updated.name}」已更新，并写入管理员审计日志。`);
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "更新失败");
+    }
+  };
+  if (loading) return <Loading text="正在读取膳食场景" />;
+  return (
+    <div className="product-page admin-page">
+      <PageIntro
+        title="膳食场景"
+        text="场景把孕期、术后、熬夜等阶段转成可执行的营养侧重与忌口提示；真正的过敏与忌口仍由硬约束校验最终把关。"
+      />
+      {message && <p className="inline-feedback">{message}</p>}
+      <div className="health-rule-list">
+        {items.map((item) => (
+          <article className="product-card" key={item.id}>
+            <header>
+              <div>
+                <span>{item.population}</span>
+                <h2>{item.name}</h2>
+              </div>
+              <em className={item.active ? "enabled" : "disabled"}>
+                {item.active ? "已启用" : "已停用"}
+              </em>
+            </header>
+            <p>{item.summary || "未填写场景说明"}</p>
+            <dl>
+              <div>
+                <dt>营养侧重</dt>
+                <dd>{(item.focus || []).join("、") || "—"}</dd>
+              </div>
+              <div>
+                <dt>优先食材</dt>
+                <dd>{(item.prefer || []).join("、") || "—"}</dd>
+              </div>
+              <div>
+                <dt>回避</dt>
+                <dd>{(item.avoid || []).join("、") || "—"}</dd>
+              </div>
+              <div>
+                <dt>优先级</dt>
+                <dd>{item.priority}</dd>
+              </div>
+            </dl>
+            <footer>
+              <a href={item.source_url || "#"} target="_blank" rel="noreferrer">
+                {item.source_document || "查看依据"}
+              </a>
+              <button onClick={() => update(item, { active: !item.active })}>
+                {item.active ? "停用" : "启用"}
+              </button>
+            </footer>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function AdminGraphPage() {
+  const [status, setStatus] = useState<any>(null),
+    [graph, setGraph] = useState<any>(null),
+    [query, setQuery] = useState(""),
+    [busy, setBusy] = useState(false),
+    [message, setMessage] = useState("");
+  const loadStatus = () =>
+    api<any>("/api/v1/knowledge-graph/status")
+      .then(setStatus)
+      .catch((reason) => setMessage(reason instanceof Error ? reason.message : "图谱状态读取失败"));
+  const explore = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      setGraph(await api<any>(`/api/v1/knowledge-graph?query=${encodeURIComponent(query)}&recipe_limit=8&edge_limit=40`));
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "图谱查询失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const sync = async () => {
+    setBusy(true);
+    setMessage("正在从菜谱库增量同步图谱…");
+    try {
+      const value = await api<any>("/api/v1/knowledge-graph/sync", { method: "POST" });
+      setMessage(`同步完成：${value.recipes ?? "—"} 道菜谱，${value.nodes ?? "—"} 个节点。`);
+      await loadStatus();
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "同步失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    void loadStatus();
+  }, []);
+  return (
+    <div className="product-page admin-page">
+      <PageIntro
+        title="知识图谱管理"
+        text="查看图数据库连接与规模、按菜谱探索局部关系网络、从菜谱库增量同步；图谱数据由结构化字段生成，可反查。"
+      />
+      {message && <p className="inline-feedback">{message}</p>}
+      <section className="product-card">
+        <header>
+          <div>
+            <span>Neo4j</span>
+            <h2>{status?.connected ? "已连接" : status?.fallback ? "未连接（本地降级）" : status ? "未连接" : "读取中"}</h2>
+          </div>
+          <button onClick={sync} disabled={busy}>
+            {busy ? "处理中" : "增量同步"}
+          </button>
+        </header>
+        <dl>
+          <div><dt>{status?.fallback ? "菜谱库（本地）" : "菜谱节点"}</dt><dd>{status?.recipes ?? "—"}</dd></div>
+          <div><dt>{status?.fallback ? "用户档案（本地）" : "用户档案"}</dt><dd>{status?.users ?? "—"}</dd></div>
+          <div><dt>节点总数</dt><dd>{status?.fallback ? "—" : status?.nodes ?? "—"}</dd></div>
+          <div><dt>关系总数</dt><dd>{status?.fallback ? "—" : status?.relationships ?? "—"}</dd></div>
+        </dl>
+        <p>{status?.message || "正在获取图数据库状态"}</p>
+      </section>
+      <section className="product-card">
+        <header>
+          <div>
+            <span>局部关系网络</span>
+            <h2>按菜谱或食材探索</h2>
+          </div>
+        </header>
+        <div className="plan-builder">
+          <label className="plan-query">
+            <span>关键词</span>
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="如 三文鱼、西兰花、清蒸"
+            />
+          </label>
+          <button onClick={explore} disabled={busy}>
+            探索图谱
+          </button>
+        </div>
+        {graph && (
+          <p>
+            命中 {graph.nodes?.length || 0} 个节点、{graph.edges?.length || 0} 条关系：
+            {(graph.nodes || []).slice(0, 12).map((node: any) => node.label || node.name).filter(Boolean).join("、")}
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export function AdminAppliancesPage() {
+  const [items, setItems] = useState<any[]>([]),
+    [loading, setLoading] = useState(true),
+    [message, setMessage] = useState("");
+  const load = () => {
+    setLoading(true);
+    api<any>("/api/v1/admin/appliances")
+      .then((value) => setItems(value.items || []))
+      .catch((reason) => setMessage(reason instanceof Error ? reason.message : "厨电读取失败"))
+      .finally(() => setLoading(false));
+  };
+  useEffect(load, []);
+  const toggle = async (item: any) => {
+    setMessage("");
+    try {
+      const updated = await api<any>(`/api/v1/admin/appliances/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: item.status === "AVAILABLE" ? "INACTIVE" : "AVAILABLE" }),
+      });
+      setItems((current) => current.map((row) => (row.id === item.id ? { ...row, ...updated } : row)));
+      setMessage(`${updated.display_name || updated.category} 状态已更新。`);
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "更新失败");
+    }
+  };
+  if (loading) return <Loading text="正在读取厨电设备" />;
+  return (
+    <div className="product-page admin-page">
+      <PageIntro
+        title="厨电设备"
+        text="按家庭汇总已登记厨电，维护登记与启停状态；本系统仅给出设备与火候适配建议，不会远程控制厨电。"
+      />
+      {message && <p className="inline-feedback">{message}</p>}
+      <div className="health-rule-list">
+        {items.map((item) => (
+          <article className="product-card" key={item.id}>
+            <header>
+              <div>
+                <span>{item.household_name || "未关联家庭"}</span>
+                <h2>{item.display_name || item.category}</h2>
+              </div>
+              <em className={item.status === "AVAILABLE" ? "enabled" : "disabled"}>
+                {item.status === "AVAILABLE" ? "可用" : "已停用"}
+              </em>
+            </header>
+            <dl>
+              <div><dt>品牌</dt><dd>{item.brand || "—"}</dd></div>
+              <div><dt>类别</dt><dd>{item.category || "—"}</dd></div>
+              <div><dt>型号</dt><dd>{item.model || "—"}</dd></div>
+              <div><dt>来源</dt><dd>{item.source || "—"}</dd></div>
+            </dl>
+            <footer>
+              <button onClick={() => toggle(item)}>
+                {item.status === "ACTIVE" ? "停用" : "启用"}
+              </button>
+            </footer>
+          </article>
+        ))}
+        {!items.length && <p className="inline-feedback">暂无已登记的厨电设备。</p>}
+      </div>
     </div>
   );
 }

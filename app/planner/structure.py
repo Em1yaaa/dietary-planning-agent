@@ -121,9 +121,12 @@ def build_slots(people: int, meal: str | None, *, wants_staple: bool = False,
 
 
 def fit_slots(slots: list[Slot], count: int) -> list[Slot]:
-    """用户说了具体菜数（如“四菜一汤”）时，把模板裁到他的数量。
+    """用户说了具体菜数（如"四菜一汤"）时，把模板裁到他的数量。
 
     先裁凉菜和素菜，保住主食、汤和荤菜，避免为了凑数把整桌结构弄塌。
+    每类降到 1 道就停；如果还是超，再按"凉菜 → 汤 → 多余素菜 → 多余荤菜"整位删掉。
+    否则两人三菜的模板裁不干净，组菜器会端出四道，调用方再按 count 硬截断——
+    截掉的正好是素菜和汤，桌上只剩两道肉。
     """
     total = sum(slot.count for slot in slots)
     if count <= 0 or total <= count:
@@ -141,6 +144,21 @@ def fit_slots(slots: list[Slot], count: int) -> list[Slot]:
             drop = min(excess, slot.count - 1)
             result[index] = Slot(slot.course, slot.count - drop, slot.label, slot.allow)
             excess -= drop
+    if excess > 0:
+        for course in ("COLD", "SOUP", "VEG_SIDE", "MEAT_MAIN", "STAPLE"):
+            if excess <= 0:
+                break
+            while excess > 0:
+                indexes = [i for i, slot in enumerate(result) if slot.course == course]
+                if not indexes:
+                    break
+                index = indexes[-1]
+                slot = result[index]
+                if slot.count > 1:
+                    result[index] = Slot(slot.course, slot.count - 1, slot.label, slot.allow)
+                else:
+                    result.pop(index)
+                excess -= 1
     return [slot for slot in result if slot.count > 0]
 
 

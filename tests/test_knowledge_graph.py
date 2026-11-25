@@ -208,7 +208,9 @@ def test_knowledge_graph_api_contract(monkeypatch) -> None:
         configured = True
 
         @staticmethod
-        def status() -> dict[str, Any]:
+        def status(local: dict[str, int] | None = None) -> dict[str, Any]:
+            # 生产代码会带上本地规模兜底参数，桩要与之一致
+            assert local is not None
             return {"configured": True, "connected": True, "recipes": 2000}
 
         @staticmethod

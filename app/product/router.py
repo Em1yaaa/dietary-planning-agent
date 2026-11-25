@@ -17,12 +17,15 @@ from app.product.models import UserAccount
 from app.product.services import (
     IngredientReadinessService,
     MultiDayPlanner,
-    RecipeImportService,
     RecipePresenter,
     ShoppingListService,
 )
 from app.product.store import ProductStore
-from app.recommendation import GroupMealRecommendationService, SingleMealRecommendationService
+from app.recommendation import (
+    GroupMealRecommendationService,
+    SingleMealRecommendationService,
+    scenario_exclusions,
+)
 
 
 class LoginRequest(BaseModel):
@@ -53,6 +56,7 @@ class PlanRequest(BaseModel):
     days: int = Field(default=3)
     start_date: date = Field(default_factory=date.today)
     query: str = Field(default="清淡家常，营养均衡", min_length=1, max_length=500)
+    scenario_code: str | None = Field(default=None, max_length=48)
 
 
 class ShoppingListRequest(BaseModel):
@@ -157,7 +161,6 @@ def create_product_router(
     presenter = RecipePresenter(repository, store)
     planner = MultiDayPlanner(repository, recommender, presenter)
     shopping_service = ShoppingListService(repository, IngredientReadinessService())
-    import_service = RecipeImportService(repository)
 
     def current_account(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -314,10 +317,13 @@ def create_product_router(
     @router.post("/plans", status_code=201)
     def create_plan(payload: PlanRequest,
                     account: Annotated[UserAccount, Depends(current_account)]) -> dict[str, Any]:
+        scenario = store.scenario_by_code(payload.scenario_code) if payload.scenario_code else None
+        exclude_terms, exclude_tags = scenario_exclusions(scenario)
         try:
             generated = planner.generate(
                 account_profile(account), store.list_fridge(account.id), payload.query,
                 payload.days, payload.start_date,
+                exclude_terms=exclude_terms or None, exclude_tags=exclude_tags or None,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -327,6 +333,9 @@ def create_product_router(
             {"query": payload.query}, generated["meals"],
         )
         result.update({key: generated[key] for key in ("daily_balance", "multi_day_balance", "strategy")})
+        result["scenario"] = ({key: scenario.get(key) for key in ("code", "name", "focus", "avoid")}
+                              if scenario else None)
+        result["scenario_filter"] = generated.get("scenario_filter")
         store.log_recommendation(
             account.id, f"{payload.days}日计划", payload.query,
             [recipe_id for meal in generated["meals"] for recipe_id in meal["recipe_ids"]], None,
@@ -642,69 +651,6 @@ def create_product_router(
         })
         store.log_admin_action(account.id, "UPLOAD_RECIPE_IMAGE", "recipe", recipe_id)
         return {**presenter.present(recipe), "extension": result}
-
-    @router.post("/admin/imports", status_code=201)
-    def admin_import(payload: ImportRequest,
-                     account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        if os.getenv("EXTERNAL_IMPORT_ENABLED", "true").lower() not in {"1", "true", "yes", "on"}:
-            raise HTTPException(403, "外部数据导入功能当前未开启")
-        try:
-            rows, normalized, duplicates = import_service.parse(payload.filename, payload.content)
-        except (ValueError, UnicodeError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-        result = store.create_import_batch(
-            payload.filename, "CSV" if payload.filename.lower().endswith(".csv") else "JSON",
-            payload.source_url, account.id, rows, normalized, duplicates,
-        )
-        store.log_admin_action(account.id, "IMPORT_RECIPES", "import_batch", result["id"], {"count": len(rows)})
-        return result
-
-    @router.get("/admin/imports")
-    def admin_imports(account: Annotated[UserAccount, Depends(require_admin)]) -> list[dict[str, Any]]:
-        _ = account
-        return store.list_import_batches()
-
-    @router.get("/admin/imports/{batch_id}")
-    def admin_import_detail(batch_id: str,
-                            account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        _ = account
-        result = store.get_import_batch(batch_id)
-        if result is None:
-            raise HTTPException(404, "导入批次不存在")
-        return result
-
-    @router.post("/admin/import-items/{item_id}/review")
-    def admin_review_import(item_id: str, payload: ImportReviewRequest,
-                            account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        status = payload.status.upper()
-        if status not in {"APPROVED", "REJECTED"}:
-            raise HTTPException(400, "审核状态必须是 APPROVED 或 REJECTED")
-        result = store.review_import_item(item_id, status, account.id, payload.reject_reason)
-        if result is None:
-            raise HTTPException(404, "导入记录不存在")
-        if status == "APPROVED" and not result.get("duplicate_recipe_id"):
-            recipe = import_service.adapt_approved(result, f"external:{result['batch_id']}")
-            if repository.get(recipe.recipe_id) is None:
-                repository.recipes.append(recipe)
-                repository._by_id[recipe.recipe_id] = recipe
-                import_service.existing_names[recipe.name.strip()] = recipe.recipe_id
-                store.save_recipe_extension(recipe.recipe_id, {
-                    "source": f"外部导入 {result['batch_id']}", "source_type": "EXTERNAL_IMPORT",
-                    "review_status": "APPROVED", "active": True, "imported_payload": result,
-                })
-                # Increment only on administrator approval, never on a chat turn.
-                recommender.retriever.add_recipe(recipe)
-                recommender.disabled_recipe_ids.discard(recipe.recipe_id)
-                if group_recommender is not None:
-                    group_recommender.single.retriever.add_recipe(recipe)
-                    group_recommender.single.disabled_recipe_ids.discard(recipe.recipe_id)
-                if knowledge_graph.configured:
-                    try:
-                        knowledge_graph.sync_recipe(recipe)
-                    except (KnowledgeGraphUnavailable, RuntimeError):
-                        pass
-        store.log_admin_action(account.id, f"REVIEW_IMPORT_{status}", "import_item", item_id)
-        return result
 
     @router.post("/admin/vector-index/refresh")
     def admin_refresh_vector(account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:

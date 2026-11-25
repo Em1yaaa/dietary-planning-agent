@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -33,19 +34,57 @@ class CompatibilityMatrix:
 
 class SharedIngredientOptimizer:
     pantry_terms: ClassVar[set[str]] = {
-        "水", "纯净水", "食用油", "植物油", "盐", "糖", "白糖", "冰糖", "淀粉", "生粉",
+        "水", "清水", "纯净水", "温水", "开水", "冷水", "热水", "凉水", "冰水",
+        "食用油", "植物油", "盐", "糖", "白糖", "冰糖", "淀粉", "生粉",
         "生抽", "老抽", "酱油", "料酒", "醋", "白醋", "香醋", "胡椒粉", "白胡椒粉", "黑胡椒粉",
         "葱", "姜", "蒜", "大蒜", "葱姜水", "味精", "鸡精", "小米辣", "辣椒", "花椒", "豆豉",
-        "白砂糖", "芝麻油", "香油",
+        "白砂糖", "芝麻油", "香油", "鸡粉", "陈醋", "米醋", "香葱", "葱花", "蒜末", "姜片",
         "蚝油", "蒸鱼豉油", "辣椒油", "豆瓣酱", "甜面酱", "沙茶酱", "辣椒酱", "番茄酱",
     }
 
+    # "去皮土豆"和"土豆"是同一笔采购。菜谱里写了加工状态的（去皮/水发/新鲜…），
+    # 在"食材能不能共用"这件事上必须归一，否则同一颗土豆会被算成两种食材。
+    _PURCHASE_PREFIXES: ClassVar[tuple[str, ...]] = (
+        "去皮", "水发", "洗净", "新鲜", "冷冻", "速冻", "罐装", "盒装", "袋装",
+    )
+    # 食材名后面常带着份量："鲜香菇2朵"、"鳊鱼一条"、"米2人份"。
+    # 这些尾缀和"买哪种食材"无关，留着会让同一份香菇分成两种。
+    _QUANTITY_SUFFIX = re.compile(
+        r"(?:\d+(?:\.\d+)?\s*(?:克|千克|公斤|毫升|升|两|斤|寸|人份|份|个|只|条|根|片|朵|颗|粒|"
+        r"勺|大勺|小勺|茶匙|汤匙|杯|碗|把|块|张|段|瓣|头|颗|颗|g|kg|ml|l))+\s*$",
+        re.IGNORECASE,
+    )
+    _VAGUE_SUFFIXES: ClassVar[tuple[str, ...]] = (
+        "适量", "少许", "少量", "数个", "若干", "一把", "各适量", "半根", "半片", "半条",
+        "一个", "一条", "一根", "一片", "两个", "三根",
+    )
+
+    @classmethod
+    def _canonical(cls, name: str) -> str:
+        result = "".join(str(name or "").split())
+        for _ in range(3):
+            for prefix in cls._PURCHASE_PREFIXES:
+                if result.startswith(prefix) and len(result) > len(prefix) + 1:
+                    result = result[len(prefix):]
+                    break
+            else:
+                break
+        for _ in range(3):
+            stripped = cls._QUANTITY_SUFFIX.sub("", result)
+            for suffix in cls._VAGUE_SUFFIXES:
+                if stripped.endswith(suffix) and len(stripped) > len(suffix) + 1:
+                    stripped = stripped[: -len(suffix)]
+                    break
+            if stripped == result:
+                break
+            result = stripped
+        return result
+
     @classmethod
     def core_ingredients(cls, recipe: Recipe) -> set[str]:
-        return {item.canonical_name for item in recipe.ingredients
-                if item.canonical_name
-                and not any(item.canonical_name == term or item.canonical_name.startswith(term)
-                            for term in cls.pantry_terms)}
+        names = {cls._canonical(item.canonical_name) for item in recipe.ingredients if item.canonical_name}
+        return {name for name in names if name
+                and not any(name == term or name.startswith(term) for term in cls.pantry_terms)}
 
     @staticmethod
     def overlap_score(selected: list[Recipe]) -> float:

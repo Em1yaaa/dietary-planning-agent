@@ -19,7 +19,7 @@ from app.household_health.services import HouseholdConversationRecommendationAda
 from app.knowledge_graph import KnowledgeGraphUnavailable, Neo4jKnowledgeGraph
 from app.llm import LLMRequiredError, LocalRuleFallbackProvider, load_local_env, provider_from_env
 from app.product.router import create_product_router
-from app.product.services import RecipeImportService, RecipePresenter
+from app.product.services import RecipePresenter
 from app.product.store import ProductStore
 from app.recommendation import (
     GroupConversationRecommendationAdapter,
@@ -58,11 +58,8 @@ conversation_store = ConversationStore()
 profiles = {str(x["id"]): x for x in load_profiles()}
 product_store = ProductStore()
 product_store.seed_accounts(profiles)
-for imported_row in product_store.approved_import_rows():
-    imported = RecipeImportService.adapt_approved(imported_row, f"external:{imported_row['batch_id']}")
-    if repository.get(imported.recipe_id) is None:
-        repository.recipes.append(imported)
-        repository._by_id[imported.recipe_id] = imported
+# 菜谱导入/审核功能已下线：库里遗留的 "已通过" 外部菜谱不再注入推荐池，
+# 否则运营侧已经没有入口去审核或撤回它们。
 single_service = SingleMealRecommendationService(repository)
 group_service = GroupMealRecommendationService(repository)
 disabled_recipe_ids = {
@@ -238,11 +235,18 @@ def conversation(conversation_id: str, request: RecommendationRequest, http_requ
     # 只有调用方真的传了 dish_count 才按它来；没传就交给"按人数定菜数"的规则。
     explicit_count = request.dish_count if "dish_count" in request.model_fields_set else None
     with lock:
-        result = conversation_service.turn(
-            conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
-            client_message_id=request.client_message_id,
-            remove_constraint_id=request.remove_constraint_id,
-        )
+        if chain_engine_enabled():
+            result = _get_diet_chain().turn(
+                conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
+                client_message_id=request.client_message_id,
+                remove_constraint_id=request.remove_constraint_id,
+            )
+        else:
+            result = conversation_service.turn(
+                conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
+                client_message_id=request.client_message_id,
+                remove_constraint_id=request.remove_constraint_id,
+            )
     _decorate_menu(result, profile, request.user_id, account.id if account else None)
     product_store.log_conversation(
         conversation_id, account.id if account else f"user-{request.user_id}", request.query,
@@ -352,9 +356,139 @@ def recipe(recipe_id: str) -> dict[str, Any]:
     return recipe_presenter.present(item, base=single_service._menu_item(item, {}, "", [], []))
 
 
+_langchain_retriever: Any | None = None
+_langchain_retriever_lock = threading.Lock()
+
+
+def _get_langchain_retriever():
+    """LangChain Retriever 单例：复用推荐链路的 BM25 + FAISS 索引，不重复加载向量。"""
+    global _langchain_retriever
+    if _langchain_retriever is None:
+        with _langchain_retriever_lock:
+            if _langchain_retriever is None:
+                from app.rag import build_langchain_retriever
+                _langchain_retriever = build_langchain_retriever(
+                    repository, hybrid=single_service.retriever)
+    return _langchain_retriever
+
+
+@app.get("/api/v1/rag/retrieve")
+def rag_retrieve(q: str, top_k: int = Query(8, ge=1, le=30)) -> dict[str, Any]:
+    """LangChain Retriever 召回的菜谱（报告 p8「LangChain 编排引擎」/ p11 多链协同）。
+
+    与推荐主链路共用同一个 HybridRetriever（BM25 + FAISS），
+    这里只把召回结果包成 LangChain ``Document``，证明框架在运行期真的被调用。
+    """
+    if not q.strip():
+        raise HTTPException(400, "q 不能为空")
+    try:
+        retriever = _get_langchain_retriever()
+        retriever.top_k = top_k
+        documents = retriever.invoke(q)
+    except ImportError as exc:
+        raise HTTPException(503, "未安装 langchain-core，LangChain 检索不可用") from exc
+    except Exception as exc:
+        raise HTTPException(500, f"LangChain 检索失败: {type(exc).__name__}") from exc
+    return {
+        "query": q,
+        "framework": "langchain_core.retrievers.BaseRetriever",
+        "total": len(documents),
+        "items": [
+            {
+                "recipe_id": document.metadata.get("recipe_id"),
+                "name": document.metadata.get("name"),
+                "taste_tags": document.metadata.get("taste_tags"),
+                "meal_tags": document.metadata.get("meal_tags"),
+                "content": document.page_content,
+            }
+            for document in documents
+        ],
+    }
+
+
+_diet_chain: Any | None = None
+_diet_chain_lock = threading.Lock()
+
+
+def chain_engine_enabled() -> bool:
+    """``CHAIN_ENGINE=langchain`` 时对话入口走 LangChain 编排；``legacy`` 走原路径。"""
+    return os.getenv("CHAIN_ENGINE", "langchain").strip().lower() in {
+        "1", "true", "yes", "on", "langchain",
+    }
+
+
+def _get_diet_chain():
+    """LangChain 编排单例。模型不可用时链退化为纯规则，不报错。"""
+    global _diet_chain
+    if _diet_chain is None:
+        with _diet_chain_lock:
+            if _diet_chain is None:
+                from app.chain.llm import build_chat_model, build_reply_model
+                from app.chain.pipeline import DietChain
+
+                _diet_chain = DietChain(
+                    conversation_service,
+                    intent_llm=build_chat_model(temperature=0.0, max_tokens=450),
+                    reply_llm=build_reply_model(),
+                    threshold=float(os.getenv("CHAIN_RULE_THRESHOLD", "0.75")),
+                    reply_mode=os.getenv("CHAIN_REPLY_MODE", "service").strip().lower(),
+                )
+    return _diet_chain
+
+
+@app.get("/api/v1/chain/status")
+def chain_status() -> dict[str, Any]:
+    """展示 LangChain 编排的真实结构——答辩现场可直接开这一页。"""
+    from app.chain.llm import active_model_names
+
+    chain = _get_diet_chain()
+    retriever = chain.retrieve_chain.retriever
+    return {
+        "engine": "langchain",
+        "enabled": chain_engine_enabled(),
+        "stages": [type(step).__name__ for step in getattr(chain.runnable, "steps", [])],
+        "intent": {
+            "framework": "langchain_core.runnables.RunnableBranch",
+            "rule_threshold": chain.intent_chain.threshold,
+            "llm_fallback": chain.intent_chain.llm_recognizer is not None,
+            "escalation_rate": round(chain.intent_chain.escalation_rate, 4),
+        },
+        "retrieve": {
+            "framework": type(retriever).__name__,
+            "retrievers": [type(item).__name__ for item in getattr(retriever, "retrievers", [])],
+            "weights": list(getattr(retriever, "weights", [])),
+        },
+        "reply": {
+            "framework": "ChatPromptTemplate | ChatOpenAI | StrOutputParser",
+            "mode": chain.reply_mode,
+            "llm_available": chain.reply_chain.runnable is not None,
+        },
+        "models": active_model_names(),
+    }
+
+
+@app.get("/api/v1/chain/recognize")
+def chain_recognize(message: str, menu: str = "") -> dict[str, Any]:
+    """单独调用意图链，返回来源（RULE/LLM）与耗时，用于对比演示。"""
+    if not message.strip():
+        raise HTTPException(400, "message 不能为空")
+    names = [item.strip() for item in menu.split(",") if item.strip()]
+    return _get_diet_chain().recognize(message, names)
+
+
+@app.get("/api/v1/chain/retrieve")
+def chain_retrieve(q: str, top_k: int = Query(8, ge=1, le=30)) -> dict[str, Any]:
+    """走 LangChain ``EnsembleRetriever``（字面 + 向量加权 RRF）的召回。"""
+    if not q.strip():
+        raise HTTPException(400, "q 不能为空")
+    chain = _get_diet_chain()
+    chain.retrieve_chain.top_k = top_k
+    return {"query": q, **chain.retrieve_chain.invoke(q)}
+
+
 @app.get("/api/v1/knowledge-graph/status")
 def knowledge_graph_status() -> dict[str, Any]:
-    return knowledge_graph.status()
+    return knowledge_graph.status({"recipes": len(repository.recipes), "users": len(profiles)})
 
 
 @app.post("/api/v1/knowledge-graph/sync")

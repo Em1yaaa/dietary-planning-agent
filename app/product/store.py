@@ -8,14 +8,16 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core import IngredientNormalizer
+from app.db import create_database_engine, describe
 from app.product.models import (
     AdminActionLog,
     AuthSession,
     ConversationLog,
+    DietaryScenario,
     FavoriteRecipe,
     FridgeItem,
     LoginLog,
@@ -46,17 +48,17 @@ class ProductStore:
     """Compatibility-first application database layered on top of immutable source files."""
 
     def __init__(self, database_path: Path | None = None) -> None:
+        # self.path 仍指向 data/ 下的 SQLite 文件，仅用于定位同级的文件产物目录
+        # （健康报告、图片缓存等），数据库本身可能已切到 MySQL。
         configured = os.getenv("APP_DATABASE_PATH", "").strip()
         path = database_path or (Path(configured) if configured else ROOT / "data" / "fotile_product.db")
         if not path.is_absolute():
             path = ROOT / path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.engine = create_engine(
-            f"sqlite:///{path}",
-            connect_args={"check_same_thread": False},
-            pool_pre_ping=True,
-        )
+        self.data_dir = path.parent
+        self.engine, self.url = create_database_engine(database_path)
+        self.backend = describe(self.url)
         ProductBase.metadata.create_all(self.engine)
 
     def seed_accounts(self, profile_ids: Iterable[str]) -> None:
@@ -582,6 +584,20 @@ class ProductStore:
             session.commit()
             session.refresh(item)
             return self._recipe_extension_dict(item)
+
+    def scenario_by_code(self, code: str) -> dict[str, Any] | None:
+        """按编码取启用中的膳食场景，供多日计划等非家庭链路复用同一份场景口径。"""
+        with Session(self.engine) as session:
+            row = session.scalars(
+                select(DietaryScenario).where(DietaryScenario.code == code, DietaryScenario.active.is_(True))
+            ).first()
+            if row is None:
+                return None
+            return {
+                "id": row.id, "code": row.code, "name": row.name, "population": row.population,
+                "summary": row.summary, "focus": row.focus or [], "prefer": row.prefer or [],
+                "reduce": row.reduce or [], "avoid": row.avoid or [], "priority": row.priority,
+            }
 
     def log_recommendation(self, user_id: str | None, mode: str, query: str,
                            recipe_ids: list[str], response_ms: float | None, success: bool = True) -> None:

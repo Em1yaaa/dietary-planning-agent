@@ -472,6 +472,10 @@ class ConversationIntentParser:
         if "汤" in text: dish_types.append("SOUP")
         if re.search(r"小菜|配菜|配一(?:道|个)", text): dish_types.append("SIDE_DISH")
         menu_blueprint, dish_count = self._menu_blueprint(text, dish_types, has_plan)
+        if dish_count is None and meal == "夜宵":
+            # 夜宵不是正餐，用户说"有点饿""垫垫"时端三菜一汤是错位的。
+            # 没点名菜数就按"一道主食/汤 + 一道小菜"的两道来，撑不着也够顶。
+            dish_count = 2
         choice_groups = self._choice_groups(text, self._ingredients(text))
         choice_values = {value for group in choice_groups for value in group.get("values", [])}
         if choice_values:

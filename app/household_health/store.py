@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.product.models import (
     Appliance,
+    DietaryScenario,
     HealthKnowledgeRule,
     HealthMetricRecord,
     HealthReport,
@@ -74,6 +75,143 @@ class HouseholdHealthStore:
                 if item is None:
                     session.add(HealthKnowledgeRule(**row, review_status="APPROVED", active=True, source_version="1.0"))
             session.commit()
+
+    def seed_scenarios(self) -> None:
+        # 内置场景模板的版本号：改动下方 SCENARIOS 内容时递增即可让存量库同步刷新。
+        seed_rev = 6
+        scenarios = [
+            {
+                "id": "scene-pregnancy", "code": "PREGNANCY", "name": "孕期", "population": "孕妇",
+                "summary": "在保证能量充足的前提下，侧重叶酸、铁、钙与优质蛋白，严格回避生食与酒精。",
+                "focus": ["叶酸与铁", "钙与优质蛋白", "少食多餐"], "prefer": ["深绿色蔬菜", "瘦肉", "蛋奶", "豆制品"],
+                "reduce": ["咖啡因", "腌制食品", "高糖零食"],
+                "avoid": ["刺身", "生鱼", "生食", "溏心蛋", "未灭菌", "白酒", "黄酒", "酒酿"],
+                "source_organization": "中国营养学会", "source_document": "中国居民膳食指南（2022）孕期妇女膳食指南",
+                "source_url": "http://dg.cnsoc.org/", "priority": 95, "sort_order": 10,
+            },
+            {
+                "id": "scene-lactation", "code": "LACTATION", "name": "产后哺乳", "population": "哺乳期女性",
+                "summary": "增加优质蛋白与汤水摄入，兼顾钙铁补充，回避酒精与过量咖啡因。",
+                "focus": ["优质蛋白", "汤水与水分", "钙与铁"], "prefer": ["鱼汤", "瘦肉", "奶类", "杂粮"],
+                "reduce": ["浓咖啡", "浓茶", "高油催奶汤"],
+                "avoid": ["白酒", "黄酒", "酒酿", "咖啡", "浓茶"],
+                "source_organization": "中国营养学会", "source_document": "中国居民膳食指南（2022）哺乳期妇女膳食指南",
+                "source_url": "http://dg.cnsoc.org/", "priority": 90, "sort_order": 20,
+            },
+            {
+                "id": "scene-post-op", "code": "POST_OP", "name": "术后恢复", "population": "术后恢复期人群",
+                "summary": "以易消化、软烂、高蛋白为主，减少辛辣油炸与粗硬食物，帮助组织修复。",
+                "focus": ["易消化", "高蛋白", "少渣软食"], "prefer": ["蒸煮炖", "鱼虾", "蛋羹", "软烂主食"],
+                "reduce": ["油炸", "粗纤维过多", "高盐"],
+                "avoid": ["麻辣", "香辣", "辣椒", "辣酱", "花椒", "油炸", "煎炸", "炸制", "烧烤", "炭烤",
+                          "白酒", "啤酒", "酒酿", "蛋糕", "甜品", "甜点", "冰淇淋", "蜂蜜"],
+                "source_organization": "国家卫生健康委员会", "source_document": "成人围手术期营养支持指南（临床营养实践参考）",
+                "source_url": None, "priority": 88, "sort_order": 30,
+            },
+            {
+                "id": "scene-training", "code": "INTENSE_TRAINING", "name": "高强度运动期", "population": "规律高强度训练人群",
+                "summary": "提高优质蛋白与碳水比例，关注补水与电解质，训练前后安排易吸收的一餐。",
+                "focus": ["优质蛋白", "优质碳水", "补水与电解质"], "prefer": ["鸡胸", "鱼", "蛋奶", "米饭面食", "蔬果"],
+                "reduce": ["油炸", "酒精", "空热量零食"],
+                "avoid": [],
+                "source_organization": "中国营养学会", "source_document": "中国居民膳食指南（2022）运动人群膳食建议",
+                "source_url": "http://dg.cnsoc.org/", "priority": 80, "sort_order": 40,
+            },
+            {
+                "id": "scene-late-night", "code": "LATE_NIGHT", "name": "熬夜期", "population": "作息不规律、夜间工作人群",
+                "summary": "夜宵清淡易消化，补充B族维生素与优质蛋白，避免高糖高油加重负担。",
+                "focus": ["B族维生素", "优质蛋白", "清淡夜宵"], "prefer": ["杂粮", "奶类", "蛋类", "深色蔬菜"],
+                "reduce": ["高糖饮料", "油炸夜宵", "过饱"],
+                "avoid": ["咖啡", "浓茶", "甜品", "蛋糕", "油炸", "冰淇淋"],
+                "source_organization": "中国营养学会", "source_document": "中国居民膳食指南（2022）一般人群膳食建议",
+                "source_url": "http://dg.cnsoc.org/", "priority": 70, "sort_order": 50,
+            },
+            {
+                "id": "scene-glucose", "code": "GLUCOSE_CONTROL", "name": "控糖", "population": "血糖关注人群",
+                "summary": "以低升糖主食与充足蔬菜打底，保证蛋白质，回避含糖饮料与甜点。",
+                "focus": ["低升糖主食", "蔬菜覆盖", "蛋白质来源"], "prefer": ["杂粮饭", "豆类", "绿叶菜", "鱼虾"],
+                "reduce": ["精制主食", "高糖水果过量", "勾芡"],
+                "avoid": ["糖醋", "拔丝", "蜜汁", "蛋糕", "甜品", "甜点", "冰淇淋", "蜂蜜", "含糖", "粥"],
+                "source_organization": "国家卫生健康委员会", "source_document": "成人糖尿病食养指南（2023年版）",
+                "source_url": "https://www.nhc.gov.cn/sps/c100088/202301/", "priority": 92, "sort_order": 60,
+            },
+            {
+                "id": "scene-salt", "code": "SALT_CONTROL", "name": "控压少盐", "population": "血压关注人群",
+                "summary": "清淡烹饪、减少加工与腌制食品，增加高钾蔬果与天然食材风味。",
+                "focus": ["少盐清淡", "高钾蔬果", "天然风味"], "prefer": ["清蒸", "炖煮", "新鲜蔬果", "薯类"],
+                "reduce": ["酱油", "盐", "高钠调味"],
+                "avoid": ["腌制", "腌", "腊肉", "腊肠", "咸鱼", "咸菜", "酱菜", "火腿", "培根", "香肠",
+                          "豆瓣酱", "腐乳", "咸", "卤", "酱油", "酱汁"],
+                "source_organization": "国家卫生健康委员会", "source_document": "成人高血压食养指南（2023年版）",
+                "source_url": "https://www.nhc.gov.cn/sps/c100088/202301/", "priority": 92, "sort_order": 70,
+            },
+            {
+                "id": "scene-child", "code": "CHILD_GROWTH", "name": "儿童成长", "population": "学龄儿童",
+                "summary": "保证优质蛋白与钙铁锌，控制添加糖与油炸，兼顾口味接受度与过敏安全。",
+                "focus": ["优质蛋白", "钙铁锌", "少添加糖"], "prefer": ["奶类", "蛋类", "鱼虾", "蔬果", "杂粮"],
+                "reduce": ["油炸", "含糖饮料", "重口味调味"],
+                "avoid": ["白酒", "啤酒", "咖啡", "辣椒", "麻辣"],
+                "source_organization": "中国营养学会", "source_document": "中国学龄儿童膳食指南（2022）",
+                "source_url": "http://dg.cnsoc.org/", "priority": 85, "sort_order": 80,
+            },
+        ]
+        with self.engine.begin() as connection:
+            columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(dietary_scenarios)")}
+            if "seed_rev" not in columns:
+                connection.exec_driver_sql("ALTER TABLE dietary_scenarios ADD COLUMN seed_rev INTEGER DEFAULT 0")
+        with Session(self.engine) as session:
+            for row in scenarios:
+                existing = session.get(DietaryScenario, row["id"])
+                if existing is None:
+                    session.add(DietaryScenario(**row, active=True, seed_rev=seed_rev))
+                    continue
+                # 模板内容由代码维护，只在版本升级时覆盖；管理员控制的启用状态不动。
+                if (existing.seed_rev or 0) < seed_rev:
+                    for key in ("name", "population", "summary", "focus", "prefer", "reduce", "avoid",
+                                "priority", "sort_order"):
+                        setattr(existing, key, row[key])
+                    existing.seed_rev = seed_rev
+            session.commit()
+
+    def scenarios(self, active_only: bool = True) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            statement = select(DietaryScenario)
+            if active_only:
+                statement = statement.where(DietaryScenario.active.is_(True))
+            rows = session.scalars(statement.order_by(DietaryScenario.sort_order, DietaryScenario.code)).all()
+            return [self._scenario(row) for row in rows]
+
+    def scenario(self, code: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.scalars(
+                select(DietaryScenario).where(DietaryScenario.code == code, DietaryScenario.active.is_(True))
+            ).first()
+            return self._scenario(row) if row is not None else None
+
+    def update_scenario(self, scenario_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {"name", "population", "summary", "focus", "prefer", "reduce", "avoid", "priority", "active"}
+        with Session(self.engine) as session:
+            row = session.get(DietaryScenario, scenario_id)
+            if row is None:
+                return None
+            for key, value in changes.items():
+                if key in allowed and value is not None:
+                    setattr(row, key, value)
+            row.updated_at = utcnow()
+            session.commit()
+            session.refresh(row)
+            return self._scenario(row)
+
+    @staticmethod
+    def _scenario(item: DietaryScenario) -> dict[str, Any]:
+        return {
+            "id": item.id, "code": item.code, "name": item.name, "population": item.population,
+            "summary": item.summary, "focus": item.focus or [], "prefer": item.prefer or [],
+            "reduce": item.reduce or [], "avoid": item.avoid or [], "priority": item.priority,
+            "sort_order": item.sort_order, "active": item.active,
+            "source_organization": item.source_organization, "source_document": item.source_document,
+            "source_url": item.source_url,
+        }
 
     @staticmethod
     def _household(item: Household) -> dict[str, Any]:
@@ -276,6 +414,25 @@ class HouseholdHealthStore:
                 Appliance.household_id == household_id).order_by(Appliance.created_at)
             ).all()]
 
+    def all_appliances(self) -> list[dict[str, Any]]:
+        """管理员视角：跨家庭汇总已登记厨电，便于核对适配能力与启停状态。"""
+        with Session(self.engine) as session:
+            rows = session.execute(
+                select(Appliance, Household.name).join(Household, Appliance.household_id == Household.id)
+                .order_by(Household.name, Appliance.category)
+            ).all()
+            return [{**self._appliance(item), "household_name": household_name} for item, household_name in rows]
+
+    def set_appliance_status(self, appliance_id: str, status: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(Appliance, appliance_id)
+            if row is None:
+                return None
+            row.status = status
+            session.commit()
+            session.refresh(row)
+            return self._appliance(row)
+
     def rules(self, active_only: bool = True) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
             statement = select(HealthKnowledgeRule)
@@ -317,6 +474,35 @@ class HouseholdHealthStore:
                                            for key, value in sorted(distribution.items())],
                 "privacy_mode": "AGGREGATED_ONLY",
             }
+
+    @staticmethod
+    def _plan(item: Any) -> dict[str, Any]:
+        return {
+            "id": item.id,
+            "household_id": item.household_id,
+            "created_by": item.created_by,
+            "participant_ids": list(item.participant_ids or []),
+            "query": item.query,
+            "shared_recipe_ids": [str(value) for value in (item.shared_recipe_ids or [])],
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+        }
+
+    def household_plan(self, user_id: str, plan_id: str) -> dict[str, Any] | None:
+        """按 id 取家庭配餐方案，只允许方案所属家庭的 owner 读取。"""
+        with Session(self.engine) as session:
+            item = session.scalar(select(HouseholdMealPlan).join(
+                Household, Household.id == HouseholdMealPlan.household_id,
+            ).where(HouseholdMealPlan.id == plan_id, Household.owner_user_id == user_id))
+            return self._plan(item) if item is not None else None
+
+    def latest_household_plan(self, user_id: str, household_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            item = session.scalar(select(HouseholdMealPlan).join(
+                Household, Household.id == HouseholdMealPlan.household_id,
+            ).where(HouseholdMealPlan.household_id == household_id,
+                    Household.owner_user_id == user_id,
+                    ).order_by(HouseholdMealPlan.created_at.desc()))
+            return self._plan(item) if item is not None else None
 
     def save_household_plan(self, user_id: str, household_id: str, participant_ids: list[str], query: str,
                             result: dict[str, Any]) -> str:

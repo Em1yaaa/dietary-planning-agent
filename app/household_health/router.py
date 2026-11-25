@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.conversation.service import ConversationAgentService
 from app.core import RecipeRepository
+from app.household_health.alerts import HouseholdAlertService
 from app.household_health.services import (
     GOAL_DEFINITIONS,
     MEDICAL_NOTICE,
@@ -117,6 +118,7 @@ class HouseholdPlanRequest(BaseModel):
     participant_ids: list[str] = Field(min_length=1, max_length=20)
     query: str = Field(default="家常、营养结构均衡", min_length=1, max_length=500)
     dish_count: int = Field(default=4, ge=2, le=12)
+    scenario_code: str | None = Field(default=None, max_length=48)
 
 
 class HouseholdTurnRequest(HouseholdPlanRequest):
@@ -132,6 +134,22 @@ class HealthRulePatch(BaseModel):
     applicable_population: str | None = Field(default=None, max_length=240)
 
 
+class ScenarioPatch(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    population: str | None = Field(default=None, max_length=120)
+    summary: str | None = Field(default=None, max_length=240)
+    focus: list[str] | None = None
+    prefer: list[str] | None = None
+    reduce: list[str] | None = None
+    avoid: list[str] | None = None
+    priority: int | None = Field(default=None, ge=0, le=100)
+    active: bool | None = None
+
+
+class AppliancePatch(BaseModel):
+    status: str = Field(pattern="^(AVAILABLE|INACTIVE)$")
+
+
 def create_household_health_router(product_store: ProductStore, repository: RecipeRepository,
                                    recommender: SingleMealRecommendationService,
                                    conversation_service: ConversationAgentService | None = None,
@@ -140,9 +158,11 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
     bearer = HTTPBearer(auto_error=False)
     store = HouseholdHealthStore(product_store)
     store.seed_rules()
+    store.seed_scenarios()
     extractor = HealthDocumentExtractor()
     adapter = GenericHealthReportAdapter()
     rules = HealthDietRuleEngine()
+    alerts = HouseholdAlertService()
     planner = HouseholdMealPlanner(repository, recommender)
     appliance_matcher = ApplianceMatcher()
     ingredient_readiness = IngredientReadinessService()
@@ -371,6 +391,32 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
                 "control_mode": "ADVICE_ONLY",
                 "notice": "当前仅提供设备适配建议，不会远程控制厨电。"}
 
+    @router.get("/households/{household_id}/alerts")
+    def household_alerts(household_id: str, plan_id: str | None = None,
+                         account_value: UserAccount = account_dependency) -> dict[str, Any]:
+        """家庭健康预警：指标异常 + 菜单营养结构缺口。
+
+        有 plan_id 就用该方案算营养预警，没有就用最近一次方案；两者都没有时只报指标异常。
+        """
+        owned(account_value, household_id)
+        summary = store.household_summary(account_value.id, household_id)
+        if summary is None:
+            raise HTTPException(404, "家庭不存在")
+        members = [store.member(account_value.id, member["id"]) or member for member in summary["members"]]
+        plan = store.household_plan(account_value.id, plan_id) if plan_id \
+            else store.latest_household_plan(account_value.id, household_id)
+        menu = []
+        if plan:
+            wanted = set(plan["shared_recipe_ids"])
+            menu = [recipe for recipe in repository.recipes if recipe.recipe_id in wanted]
+        result = alerts.evaluate(members, menu)
+        result.update({
+            "household_id": household_id,
+            "plan_id": plan["id"] if plan else None,
+            "plan_created_at": plan["created_at"] if plan else None,
+        })
+        return result
+
     @router.post("/household-plans", status_code=201)
     def household_plan(payload: HouseholdPlanRequest,
                        account_value: UserAccount = account_dependency) -> dict[str, Any]:
@@ -384,7 +430,12 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
                 item.get("confirmed_metrics", []), item.get("goals", []), store.rules(),
             )
             members.append(item)
-        result = planner.plan(members, payload.query, payload.dish_count)
+        scenario = None
+        if payload.scenario_code:
+            scenario = store.scenario(payload.scenario_code)
+            if scenario is None:
+                raise HTTPException(404, "膳食场景不存在或已停用")
+        result = planner.plan(members, payload.query, payload.dish_count, scenario=scenario)
         result["shared_dishes"] = decorate_family_menu(
             list(result.get("shared_dishes", [])), account_value, payload.household_id,
         )
@@ -464,6 +515,48 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
         if result is None: raise HTTPException(404, "健康规则不存在")
         product_store.log_admin_action(admin.id, "UPDATE_HEALTH_RULE", "health_rule", rule_id,
                                        {"review_status": result.get("review_status"), "active": result.get("active")})
+        return result
+
+    @router.get("/scenarios")
+    def scenarios(_: UserAccount = account_dependency) -> dict[str, Any]:
+        items = store.scenarios(active_only=True)
+        return {
+            "items": items,
+            "total": len(items),
+            "nutrition_mode": "QUALITATIVE",
+            "notice": "场景只调整营养侧重与忌口提示，过敏与忌口仍由硬约束校验最终把关。",
+            "medical_notice": MEDICAL_NOTICE,
+        }
+
+    @router.get("/admin/scenarios")
+    def admin_scenarios(_: UserAccount = admin_dependency) -> dict[str, Any]:
+        return {"items": store.scenarios(active_only=False),
+                "notice": "停用的场景不会出现在用户端选择列表。"}
+
+    @router.patch("/admin/scenarios/{scenario_id}")
+    def admin_update_scenario(scenario_id: str, payload: ScenarioPatch,
+                              admin: UserAccount = admin_dependency) -> dict[str, Any]:
+        result = store.update_scenario(scenario_id, payload.model_dump(exclude_none=True))
+        if result is None:
+            raise HTTPException(404, "膳食场景不存在")
+        product_store.log_admin_action(admin.id, "UPDATE_SCENARIO", "dietary_scenario", scenario_id,
+                                       {"active": result.get("active"), "priority": result.get("priority")})
+        return result
+
+    @router.get("/admin/appliances")
+    def admin_appliances(_: UserAccount = admin_dependency) -> dict[str, Any]:
+        items = store.all_appliances()
+        return {"items": items, "total": len(items),
+                "notice": "此处仅维护设备登记与启停，不会远程控制厨电。"}
+
+    @router.patch("/admin/appliances/{appliance_id}")
+    def admin_update_appliance(appliance_id: str, payload: AppliancePatch,
+                               admin: UserAccount = admin_dependency) -> dict[str, Any]:
+        result = store.set_appliance_status(appliance_id, payload.status)
+        if result is None:
+            raise HTTPException(404, "厨电设备不存在")
+        product_store.log_admin_action(admin.id, "UPDATE_APPLIANCE", "appliance", appliance_id,
+                                       {"status": result.get("status")})
         return result
 
     @router.get("/admin/health-dashboard")

@@ -1,0 +1,705 @@
+{
+ "params": {
+  "dimensions": 64,
+  "walks": 10,
+  "length": 30,
+  "seed": 42,
+  "top": 5
+ },
+ "graph": {
+  "nodes": 4332,
+  "edges": 54921
+ },
+ "results": {
+  "糖尿病": {
+   "related": [
+    {
+     "recipe": "洋葱炒肉",
+     "score": 0.6818,
+     "efficacies": [
+      "补气血",
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "香菇白果炒鸡丁",
+     "score": 0.6608,
+     "efficacies": [
+      "温补",
+      "降脂",
+      "控糖",
+      "健脾"
+     ]
+    },
+    {
+     "recipe": "香菇蒸鸡翅",
+     "score": 0.6552,
+     "efficacies": [
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "蒸香菇鸡",
+     "score": 0.6463,
+     "efficacies": [
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "娃娃菜炒香菇",
+     "score": 0.6441,
+     "efficacies": [
+      "通便",
+      "降脂",
+      "控糖"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "虫草花鸡汤",
+     "score": 0.4102,
+     "efficacies": [
+      "健脾",
+      "控糖",
+      "通便",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "石锅拌饭",
+     "score": 0.4043,
+     "efficacies": [
+      "补气血",
+      "健脾",
+      "降脂",
+      "控糖",
+      "清热"
+     ]
+    },
+    {
+     "recipe": "清明粿",
+     "score": 0.4031,
+     "efficacies": [
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "酿苦瓜",
+     "score": 0.3729,
+     "efficacies": [
+      "清热",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "秋葵嫩豆腐",
+     "score": 0.3558,
+     "efficacies": [
+      "控糖",
+      "通便"
+     ]
+    }
+   ],
+   "taboo": [
+    {
+     "recipe": "红豆酥",
+     "score": -0.0452,
+     "efficacies": []
+    },
+    {
+     "recipe": "肉包子",
+     "score": -0.042,
+     "efficacies": []
+    },
+    {
+     "recipe": "创意手抓饼面包",
+     "score": -0.0148,
+     "efficacies": [
+      "补钙",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "抹茶紫薯冰皮月饼",
+     "score": -0.0119,
+     "efficacies": [
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "黑森林蛋糕",
+     "score": -0.0028,
+     "efficacies": [
+      "补钙",
+      "助眠"
+     ]
+    }
+   ],
+   "count": 133,
+   "taboo_count": 798
+  },
+  "高血压": {
+   "related": [
+    {
+     "recipe": "荠菜粥",
+     "score": 0.6507,
+     "efficacies": [
+      "降脂",
+      "控糖",
+      "补钙"
+     ]
+    },
+    {
+     "recipe": "香浓豆浆",
+     "score": 0.6325,
+     "efficacies": [
+      "补钙",
+      "降脂"
+     ]
+    },
+    {
+     "recipe": "纸包三文鱼",
+     "score": 0.6302,
+     "efficacies": [
+      "降脂",
+      "控糖",
+      "清热",
+      "健脾"
+     ]
+    },
+    {
+     "recipe": "娃娃菜炒香菇",
+     "score": 0.6074,
+     "efficacies": [
+      "通便",
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "基础煮燕麦饭",
+     "score": 0.6059,
+     "efficacies": [
+      "降脂",
+      "控糖",
+      "通便"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "吐司&馒头同烹",
+     "score": 0.3658,
+     "efficacies": [
+      "通便",
+      "低钠",
+      "补气血",
+      "温补",
+      "补钙"
+     ]
+    },
+    {
+     "recipe": "翡翠鳕鱼",
+     "score": 0.3475,
+     "efficacies": [
+      "补气血",
+      "低钠"
+     ]
+    },
+    {
+     "recipe": "糯米烧麦",
+     "score": 0.3473,
+     "efficacies": [
+      "温补",
+      "健脾",
+      "润燥",
+      "降脂",
+      "控糖"
+     ]
+    },
+    {
+     "recipe": "菠菜粉丝汤",
+     "score": 0.3181,
+     "efficacies": [
+      "补气血",
+      "低钠"
+     ]
+    },
+    {
+     "recipe": "烤火鸡",
+     "score": 0.29,
+     "efficacies": [
+      "清热",
+      "降脂",
+      "控糖",
+      "健脾"
+     ]
+    }
+   ],
+   "taboo": [
+    {
+     "recipe": "火腿清蒸鹌鹑蛋",
+     "score": 0.0126,
+     "efficacies": []
+    },
+    {
+     "recipe": "卤煮小龙虾",
+     "score": 0.0255,
+     "efficacies": []
+    },
+    {
+     "recipe": "湘味炒肉",
+     "score": 0.0283,
+     "efficacies": []
+    },
+    {
+     "recipe": "五香牛肉",
+     "score": 0.0449,
+     "efficacies": []
+    },
+    {
+     "recipe": "红油鸡丝蒸嫩豆腐",
+     "score": 0.0485,
+     "efficacies": []
+    }
+   ],
+   "count": 131,
+   "taboo_count": 692
+  },
+  "骨质疏松": {
+   "related": [
+    {
+     "recipe": "脆皮黄油年糕",
+     "score": 0.6385,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "无糖牛奶蒸蛋",
+     "score": 0.6235,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "火焰布丁",
+     "score": 0.6223,
+     "efficacies": [
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "山姆会员版麻薯",
+     "score": 0.621,
+     "efficacies": [
+      "补气血",
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "牛奶蒸蛋",
+     "score": 0.607,
+     "efficacies": [
+      "补气血",
+      "补钙",
+      "助眠"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "蒸秋季时蔬",
+     "score": 0.2704,
+     "efficacies": [
+      "健脾",
+      "降脂",
+      "控糖",
+      "通便",
+      "清热",
+      "补钙",
+      "低钠"
+     ]
+    },
+    {
+     "recipe": "海鲜拼盘",
+     "score": 0.2696,
+     "efficacies": [
+      "补钙"
+     ]
+    },
+    {
+     "recipe": "豆腐蒸黄鱼",
+     "score": 0.2646,
+     "efficacies": [
+      "清热",
+      "补钙"
+     ]
+    },
+    {
+     "recipe": "烤肉&鱼头同烹",
+     "score": 0.2646,
+     "efficacies": [
+      "健脾",
+      "降脂",
+      "控糖",
+      "补钙",
+      "润燥"
+     ]
+    },
+    {
+     "recipe": "南瓜海鲜盅",
+     "score": 0.2483,
+     "efficacies": [
+      "健脾",
+      "补钙"
+     ]
+    }
+   ],
+   "taboo": [],
+   "count": 481,
+   "taboo_count": 0
+  },
+  "上火": {
+   "related": [
+    {
+     "recipe": "盐蒸橙子",
+     "score": 0.6931,
+     "efficacies": [
+      "清热"
+     ]
+    },
+    {
+     "recipe": "清炒西葫芦",
+     "score": 0.692,
+     "efficacies": [
+      "清热"
+     ]
+    },
+    {
+     "recipe": "蒜蓉茄子",
+     "score": 0.6762,
+     "efficacies": [
+      "清热"
+     ]
+    },
+    {
+     "recipe": "清蒸西葫芦",
+     "score": 0.6727,
+     "efficacies": [
+      "清热"
+     ]
+    },
+    {
+     "recipe": "柠檬百香果蜜",
+     "score": 0.6691,
+     "efficacies": [
+      "清热"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "法式红酒炖梨&白梨挞同烹",
+     "score": 0.4167,
+     "efficacies": [
+      "清热",
+      "补气血",
+      "润燥"
+     ]
+    },
+    {
+     "recipe": "时蔬烤黄鱼",
+     "score": 0.4067,
+     "efficacies": [
+      "健脾",
+      "清热",
+      "通便"
+     ]
+    },
+    {
+     "recipe": "牧羊人派",
+     "score": 0.3936,
+     "efficacies": [
+      "降脂",
+      "控糖",
+      "清热",
+      "低钠",
+      "健脾",
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "鲜虾火腿披萨2",
+     "score": 0.3887,
+     "efficacies": [
+      "清热",
+      "低钠",
+      "降脂",
+      "控糖",
+      "通便"
+     ]
+    },
+    {
+     "recipe": "烤火鸡",
+     "score": 0.3546,
+     "efficacies": [
+      "清热",
+      "降脂",
+      "控糖",
+      "健脾"
+     ]
+    }
+   ],
+   "taboo": [
+    {
+     "recipe": "红咖喱烩牛肉",
+     "score": -0.0052,
+     "efficacies": []
+    },
+    {
+     "recipe": "香辣烤鱼",
+     "score": -0.0006,
+     "efficacies": []
+    },
+    {
+     "recipe": "水盆羊肉",
+     "score": 0.0005,
+     "efficacies": []
+    },
+    {
+     "recipe": "香辣烤小龙虾",
+     "score": 0.0083,
+     "efficacies": []
+    },
+    {
+     "recipe": "宫保虾球",
+     "score": 0.018,
+     "efficacies": []
+    }
+   ],
+   "count": 166,
+   "taboo_count": 586
+  },
+  "便秘": {
+   "related": [
+    {
+     "recipe": "微烤红薯",
+     "score": 0.7661,
+     "efficacies": [
+      "通便"
+     ]
+    },
+    {
+     "recipe": "紫薯酸奶泥",
+     "score": 0.7055,
+     "efficacies": [
+      "通便"
+     ]
+    },
+    {
+     "recipe": "香甜蒸玉米",
+     "score": 0.7041,
+     "efficacies": [
+      "通便"
+     ]
+    },
+    {
+     "recipe": "清炒西兰花",
+     "score": 0.6615,
+     "efficacies": [
+      "降脂",
+      "通便"
+     ]
+    },
+    {
+     "recipe": "蚕豆炒韭菜",
+     "score": 0.6583,
+     "efficacies": [
+      "温补",
+      "通便"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "韭香双笋蛏肉百叶卷",
+     "score": 0.3826,
+     "efficacies": [
+      "清热",
+      "低钠",
+      "温补",
+      "通便"
+     ]
+    },
+    {
+     "recipe": "鱼香春卷",
+     "score": 0.3796,
+     "efficacies": [
+      "降脂",
+      "通便",
+      "补气血",
+      "健脾"
+     ]
+    },
+    {
+     "recipe": "虾饺",
+     "score": 0.3623,
+     "efficacies": [
+      "清热",
+      "降脂",
+      "低钠",
+      "通便"
+     ]
+    },
+    {
+     "recipe": "小龙虾套餐",
+     "score": 0.3577,
+     "efficacies": [
+      "通便",
+      "清热"
+     ]
+    },
+    {
+     "recipe": "健康炖汤合辑 | 6汤同出",
+     "score": 0.2894,
+     "efficacies": [
+      "补气血",
+      "健脾",
+      "助眠",
+      "温补",
+      "补钙",
+      "通便",
+      "清热"
+     ]
+    }
+   ],
+   "taboo": [],
+   "count": 206,
+   "taboo_count": 0
+  },
+  "失眠": {
+   "related": [
+    {
+     "recipe": "无糖牛奶蒸蛋",
+     "score": 0.7,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "蛋黄布丁",
+     "score": 0.6844,
+     "efficacies": [
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "奶酪包",
+     "score": 0.6698,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "脆皮黄油年糕",
+     "score": 0.6689,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "补气血"
+     ]
+    },
+    {
+     "recipe": "牛奶蒸蛋",
+     "score": 0.6625,
+     "efficacies": [
+      "补气血",
+      "补钙",
+      "助眠"
+     ]
+    }
+   ],
+   "unrelated": [
+    {
+     "recipe": "精致下午茶",
+     "score": 0.3934,
+     "efficacies": [
+      "补气血",
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "牧羊人派",
+     "score": 0.376,
+     "efficacies": [
+      "降脂",
+      "控糖",
+      "清热",
+      "低钠",
+      "健脾",
+      "补钙",
+      "助眠"
+     ]
+    },
+    {
+     "recipe": "健康炖汤合辑 | 6汤同出",
+     "score": 0.3519,
+     "efficacies": [
+      "补气血",
+      "健脾",
+      "助眠",
+      "温补",
+      "补钙",
+      "通便",
+      "清热"
+     ]
+    },
+    {
+     "recipe": "牛奶麻辣烫",
+     "score": 0.3446,
+     "efficacies": [
+      "补钙",
+      "助眠",
+      "通便",
+      "润燥"
+     ]
+    },
+    {
+     "recipe": "素什锦",
+     "score": 0.2703,
+     "efficacies": [
+      "降脂",
+      "通便",
+      "健脾",
+      "补气血",
+      "润燥",
+      "助眠"
+     ]
+    }
+   ],
+   "taboo": [],
+   "count": 212,
+   "taboo_count": 0
+  }
+ }
+}

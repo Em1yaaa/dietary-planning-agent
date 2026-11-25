@@ -130,33 +130,15 @@ def test_complete_user_and_admin_product_flow(tmp_path: Path, monkeypatch: Any) 
         f"/api/v1/admin/recipes/{recipe_id}", headers=admin, json={"active": True}
     ).status_code == 200
 
-    imported_name = "验收时蔬豆腐饭"
-    imported = client.post(
-        "/api/v1/admin/imports", headers=admin,
-        json={
-            "filename": "acceptance.json",
-            "content": json.dumps({
-                "名称": imported_name,
-                "食材清单": "豆腐、青菜、米饭",
-                "烹饪步骤": "1. 青菜炒熟；2. 豆腐蒸熟；3. 配米饭食用",
-                "标签": "晚餐、家常、清淡",
-            }, ensure_ascii=False),
-        },
-    )
-    assert imported.status_code == 201
-    batch = client.get(f"/api/v1/admin/imports/{imported.json()['id']}", headers=admin).json()
-    review = client.post(
-        f"/api/v1/admin/import-items/{batch['items'][0]['id']}/review",
-        headers=admin, json={"status": "APPROVED"},
-    )
-    assert review.status_code == 200
-    search = client.get(
-        f"/api/v1/admin/recipes?q={imported_name}", headers=admin
-    ).json()
-    assert search["total"] == 1
-    assert graph.recipe_ids
-    assert client.post("/api/v1/admin/vector-index/refresh", headers=admin).status_code == 200
+    # 菜谱导入/审核功能已按产品决定下线（前端"数据导入"页与管理端导入接口一并移除），
+    # 验收流只保留运营侧能力：索引刷新、图谱同步、日志查询。
+    refreshed = client.post("/api/v1/admin/vector-index/refresh", headers=admin)
+    assert refreshed.status_code == 200
+    assert refreshed.json()["documents"] > 0
     assert client.post("/api/v1/admin/knowledge-graph/sync", headers=admin).status_code == 200
-    assert client.get("/api/v1/admin/logs", headers=admin).status_code == 200
+    logs = client.get("/api/v1/admin/logs", headers=admin)
+    assert logs.status_code == 200
+    assert any(entry["action"] in {"REFRESH_VECTOR_INDEX", "SYNC_NEO4J"}
+               for entry in logs.json()["items"])
 
     assert client.delete(f"/api/v1/fridge/{item_id}", headers=user).status_code == 200

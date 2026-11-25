@@ -378,6 +378,32 @@ class HealthKnowledgeRule(ProductBase):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class DietaryScenario(ProductBase):
+    """膳食场景模板：把特定生理/治疗/作息阶段转换成可执行的营养侧重与忌口提示。"""
+
+    __tablename__ = "dietary_scenarios"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    code: Mapped[str] = mapped_column(String(48), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    population: Mapped[str] = mapped_column(String(120), default="一般人群")
+    summary: Mapped[str] = mapped_column(String(240), default="")
+    focus: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    prefer: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    reduce: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    avoid: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    source_organization: Mapped[str] = mapped_column(String(160), default="")
+    source_document: Mapped[str] = mapped_column(String(240), default="")
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    # 内置模板版本：种子内容随代码升级，管理员改过的启用状态始终保留。
+    seed_rev: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class Appliance(ProductBase):
     __tablename__ = "appliances"
 

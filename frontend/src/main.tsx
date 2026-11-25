@@ -23,7 +23,6 @@ import {
   SearchCheck,
   Shield,
   ShoppingBasket,
-  Upload,
   RefreshCw,
   RotateCcw,
   Search,
@@ -42,11 +41,13 @@ import {
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import {
+  AdminAppliancesPage,
   AdminDashboardPage,
+  AdminGraphPage,
   AdminHealthRulesPage,
-  AdminImportsPage,
   AdminLogsPage,
   AdminRecipesPage,
+  AdminScenariosPage,
   AdminUsersPage,
   FavoritesPage,
   FamilyHealthPage,
@@ -99,8 +100,10 @@ type Tab =
   | "用户管理"
   | "用户档案"
   | "菜谱管理"
-  | "数据导入"
   | "系统日志"
+  | "场景设置"
+  | "图谱管理"
+  | "厨电设备"
   | "评测中心";
 type User = {
   id: number;
@@ -561,11 +564,13 @@ function App() {
   const adminNav = [
     { name: "仪表盘" as Tab, icon: LayoutDashboard },
     { name: "健康规则" as Tab, icon: ShieldCheck },
+    { name: "场景设置" as Tab, icon: SlidersHorizontal },
     { name: "用户管理" as Tab, icon: Users },
     { name: "用户档案" as Tab, icon: HeartPulse },
     { name: "菜谱管理" as Tab, icon: BookOpen },
-    { name: "数据导入" as Tab, icon: Upload },
     { name: "菜谱库" as Tab, icon: Database },
+    { name: "图谱管理" as Tab, icon: Network },
+    { name: "厨电设备" as Tab, icon: Refrigerator },
     { name: "系统日志" as Tab, icon: List },
     { name: "评测中心" as Tab, icon: BarChart3 },
   ];
@@ -695,6 +700,9 @@ function App() {
               {tab === "营养报告" && <Suspense fallback={<div className="report-loading">正在加载报告中心…</div>}><NutritionReportPage go={(page) => go(page as Tab)} /></Suspense>}
               {tab === "仪表盘" && <AdminDashboardPage />}
               {tab === "健康规则" && <AdminHealthRulesPage />}
+              {tab === "场景设置" && <AdminScenariosPage />}
+              {tab === "图谱管理" && <AdminGraphPage />}
+              {tab === "厨电设备" && <AdminAppliancesPage />}
               {tab === "用户管理" && <AdminUsersPage />}
               {tab === "用户档案" && (
                 <Profiles
@@ -712,7 +720,6 @@ function App() {
               {tab === "菜谱管理" && (
                 <AdminRecipesPage onRecipe={setDetailRecipeId} />
               )}
-              {tab === "数据导入" && <AdminImportsPage />}
               {tab === "系统日志" && <AdminLogsPage />}
               {tab === "菜谱库" && (
                 <RecipeLibrary
@@ -822,10 +829,12 @@ function TopActions({
         ? [
             "仪表盘",
             "健康规则",
+            "场景设置",
             "用户管理",
             "用户档案",
             "菜谱管理",
-            "数据导入",
+            "图谱管理",
+            "厨电设备",
             "系统日志",
             "评测中心",
           ]
