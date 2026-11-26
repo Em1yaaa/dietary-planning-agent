@@ -2,10 +2,10 @@
 
 用法：
     .venv/Scripts/python.exe scripts/reset_account_password.py --username admin
-    .venv/Scripts/python.exe scripts/reset_account_password.py --username admin --password 'FotileAdmin2026!'
+    .venv/Scripts/python.exe scripts/reset_account_password.py --username admin --password 'demo-admin-password'
     .venv/Scripts/python.exe scripts/reset_account_password.py --list
 
-不指定 --password 时，admin 用 ADMIN_INITIAL_PASSWORD（默认 FotileAdmin2026!），
+不指定 --password 时，admin 用 ADMIN_INITIAL_PASSWORD（默认 demo-admin-password），
 普通用户用 USER_INITIAL_PASSWORD（默认 demo-user-password），与 seed_accounts 保持一致。
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ def main() -> None:
         if args.password:
             password = args.password
         elif account.role == "ADMIN":
-            password = os.getenv("ADMIN_INITIAL_PASSWORD", "FotileAdmin2026!")
+            password = os.getenv("ADMIN_INITIAL_PASSWORD", "demo-admin-password")
         else:
             password = os.getenv("USER_INITIAL_PASSWORD", "demo-user-password")
 

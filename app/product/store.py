@@ -63,7 +63,9 @@ class ProductStore:
 
     def seed_accounts(self, profile_ids: Iterable[str]) -> None:
         admin_username = os.getenv("ADMIN_INITIAL_USERNAME", "admin").strip() or "admin"
-        admin_password = os.getenv("ADMIN_INITIAL_PASSWORD", "FotileAdmin2026!")
+        # 默认值必须和 .env.example 保持一致：便携包不打包 .env，
+        # 目标机若没补 ADMIN_INITIAL_PASSWORD，这里就是管理员唯一能用的口令。
+        admin_password = os.getenv("ADMIN_INITIAL_PASSWORD", "demo-admin-password")
         user_password = os.getenv("USER_INITIAL_PASSWORD", "demo-user-password")
         with Session(self.engine) as session:
             if not session.scalar(select(UserAccount).where(UserAccount.username == admin_username)):

@@ -15,6 +15,11 @@ langchain-core>=1.8,<2
 langchain-openai>=1.8,<2
 # 报告 p11「FAISS 向量库 · 菜谱相似召回」
 faiss-cpu>=1.16,<2
+# Chroma 服务端向量库（CHROMA_URL 有值时优先使用；缺失会降级到 FAISS+BM25，
+# 所以必须写进清单，否则新机器装完会在无人察觉的情况下换掉检索实现）
+chromadb>=1.5,<2
+# MySQL 驱动（DATABASE_URL 指向 mysql 时必需；缺失只会静默回退 SQLite）
+PyMySQL>=1.1,<2
 neo4j>=5.26,<7
 pypdf>=5.0,<7
 PyMuPDF>=1.24,<2

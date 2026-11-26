@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import date
 from pathlib import Path
 
@@ -12,6 +13,12 @@ from app.rag import RAGDocument
 
 client = TestClient(app)
 
+# 这两个用例直接打真实产品库（TestClient(app) 在 import 时就绑定了 data/fotile_product.db），
+# 所以口令必须跟随部署配置，不能写死；否则一改 .env 的初始口令，测试就会失败，
+# 而失败后最常见的“修复”就是把库里的口令改回写死值。
+USER_PASSWORD = os.getenv("USER_INITIAL_PASSWORD", "demo-user-password")
+ADMIN_PASSWORD = os.getenv("ADMIN_INITIAL_PASSWORD", "demo-admin-password")
+
 
 def _login(username: str, password: str) -> dict[str, str]:
     response = client.post("/api/v1/auth/login", json={"username": username, "password": password})
@@ -20,8 +27,8 @@ def _login(username: str, password: str) -> dict[str, str]:
 
 
 def test_backend_enforces_user_and_admin_roles() -> None:
-    user_headers = _login("user01", "demo-user-password")
-    admin_headers = _login("admin", "FotileAdmin2026!")
+    user_headers = _login("user01", USER_PASSWORD)
+    admin_headers = _login("admin", ADMIN_PASSWORD)
     assert client.get("/api/v1/me/profile", headers=user_headers).status_code == 200
     assert client.get("/api/v1/admin/dashboard", headers=user_headers).status_code == 403
     assert client.get("/api/v1/admin/dashboard", headers=admin_headers).status_code == 200

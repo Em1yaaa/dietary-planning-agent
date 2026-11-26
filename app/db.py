@@ -20,7 +20,7 @@ import logging
 import os
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import URL, make_url
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,12 +76,27 @@ def _sqlite_engine(database_path: Path | None = None) -> tuple[Engine, str]:
         path = ROOT / path
     path.parent.mkdir(parents=True, exist_ok=True)
     url = f"sqlite:///{path}"
-    return create_engine(
+    engine = create_engine(
         url,
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 20},
         pool_pre_ping=True,
         future=True,
-    ), url
+    )
+
+    # 校园网多人同时演示时，登录日志、推荐日志都会写库。SQLite 默认是回滚日志模式，
+    # 一个写事务会把整库锁住，第二个写入直接抛 "database is locked"。
+    # WAL 让读不阻塞写，busy_timeout 把冲突从"立刻报错"改成"排队等 20 秒"。
+    @event.listens_for(engine, "connect")
+    def _sqlite_concurrency_pragmas(dbapi_connection, _connection_record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=20000")
+        finally:
+            cursor.close()
+
+    return engine, url
 
 
 def create_database_engine(database_path: Path | None = None) -> tuple[Engine, str]:
