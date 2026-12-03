@@ -89,7 +89,7 @@ ANIMAL_EXCLUDE = (
     # 名字带动物字、其实是菌菇和青菜。
     "羊肚菌", "牛肝菌", "鸡毛菜", "鸡腿菇", "猴头菇", "鸡枞菌", "鱼腥草",
     # "鲍"进了荤词表之后，杏鲍菇不能跟着变成荤菜。
-    "杏鲍菇", "鲍鱼菇", "鲍菇",
+    "杏鲍菇", "鲍鱼菇", "鲍菇", "肉桂", "肉豆蔻",
     "梨肉", "枣肉", "果肉", "椰肉", "桃肉", "杏肉", "梅肉", "橙肉", "柚肉", "瓜肉", "枣泥", "豆沙",
     # 油脂只提供香味，不构成荤菜证据：清炒菜心用一勺猪油仍是素菜。
     "猪油", "鸡油", "牛油", "荤油", "大油", "清油",
@@ -274,6 +274,9 @@ def classify(recipe: Recipe) -> DishProfile:
         reasons.append(f"菜名含“{hit}”")
     elif hit := _contains_any(name, DESSERT_TERMS):
         set_course("DESSERT", f"菜名含“{hit}”")
+    elif ("红酒" in name and name.endswith(("梨", "苹果", "桃", "无花果"))
+          and not _animal_evidence(recipe)):
+        set_course("DESSERT", "水果以红酒煮制")
     # 3) 粥
     elif hit := _contains_any(name, PORRIDGE_TERMS):
         set_course("PORRIDGE", f"菜名含“{hit}”")

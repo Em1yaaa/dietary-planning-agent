@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from collections import Counter
+from datetime import date, timedelta
+from math import floor
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, select
 from sqlalchemy.orm import Session
 
+from app.household_health.health_scores import health_date, health_history
+from app.household_health.presets import initial_members
 from app.product.models import (
     Appliance,
     DietaryScenario,
@@ -17,6 +21,8 @@ from app.product.models import (
     HouseholdMealPlan,
     HouseholdMember,
     MemberHealthGoal,
+    ProfileOverride,
+    UserAccount,
     utcnow,
 )
 from app.product.store import ProductStore
@@ -232,8 +238,118 @@ class HouseholdHealthStore:
 
     def list_households(self, user_id: str) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
-            rows = session.scalars(select(Household).where(Household.owner_user_id == user_id).order_by(Household.created_at)).all()
+            rows = session.scalars(select(Household).where(Household.owner_user_id == user_id).order_by(Household.created_at, Household.id)).all()
             return [self._household(row) for row in rows]
+
+    def seed_user01_family(self) -> None:
+        presets = [
+            ("father", "爸爸", "父亲", "ADULT", 58, "男", "URIC_ACID_AWARE", "家常小炒"),
+            ("mother", "妈妈", "母亲", "ADULT", 55, "女", "GENERAL_HEALTH", "清蒸时蔬"),
+            ("grandpa", "爷爷", "祖父母", "ELDERLY", 76, "男", "ELDERLY_FRIENDLY", "软嫩炖菜"),
+            ("child", "小雨", "女儿", "CHILD", 9, "女", "CHILD_GROWTH", "番茄和鸡蛋"),
+        ]
+        with Session(self.engine) as session:
+            if self.engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            owner = session.scalar(select(UserAccount).where(
+                UserAccount.username == "user01", UserAccount.role == "USER").with_for_update())
+            if owner is None:
+                return
+            family = session.scalar(select(Household).where(
+                Household.owner_user_id == owner.id).order_by(Household.created_at, Household.id))
+            if family is None:
+                family = Household(id=_id("household"), name="我的家庭", owner_user_id=owner.id)
+                session.add(family)
+                session.flush()
+            members = session.scalars(select(HouseholdMember).where(HouseholdMember.household_id == family.id)).all()
+            for key, name, relation, kind, age, sex, goal, preference in presets:
+                if any(m.id == f"member-user01-{key}" or m.relationship == relation or m.display_name == name or
+                       (kind != "ADULT" and m.member_type == kind) for m in members):
+                    continue
+                member = HouseholdMember(id=f"member-user01-{key}", household_id=family.id,
+                                         display_name=name, relationship=relation, member_type=kind,
+                                         age=age, sex=sex, preferences=[preference])
+                session.add(member)
+                session.flush()
+                session.add(MemberHealthGoal(id=_id("goal"), member_id=member.id, goal_code=goal))
+            session.commit()
+
+    def seed_account_families(self, profiles: dict[str, dict[str, Any]]) -> None:
+        # Only the original 50 accounts are preconfigured. User01 already has its four-person family.
+        candidates = {f"user-{n}": str(n) for n in range(2, 51) if str(n) in profiles}
+        if not candidates:
+            return
+        with Session(self.engine) as session:
+            if self.engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            owners = session.scalars(select(UserAccount).where(
+                UserAccount.id.in_(list(candidates)), UserAccount.role == "USER"
+            ).order_by(UserAccount.id).with_for_update()).all()
+            existing = set(session.scalars(select(Household.owner_user_id).where(
+                Household.owner_user_id.in_(list(candidates))
+            )))
+            overrides = dict(session.execute(select(ProfileOverride.profile_id, ProfileOverride.data).where(
+                ProfileOverride.profile_id.in_(list(candidates.values()))
+            )).all())
+            for owner in owners:
+                profile_id = candidates[owner.id]
+                if owner.id in existing or owner.profile_id != profile_id:
+                    continue
+                family = Household(id=_id("household"), name="我的家庭", owner_user_id=owner.id)
+                session.add(family)
+                session.flush()
+                profile = {**profiles[profile_id], **(overrides.get(profile_id) or {})}
+                for values in initial_members(int(profile_id), profile):
+                    goals = values.pop("goals")
+                    member = HouseholdMember(id=_id("member"), household_id=family.id, **values)
+                    session.add(member)
+                    session.flush()
+                    session.add_all(MemberHealthGoal(
+                        id=_id("goal"), member_id=member.id, goal_code=goal, source="INITIAL"
+                    ) for goal in goals)
+            session.commit()
+
+    def family_rankings(self, today: date | None = None, sort_by: str = "total") -> dict[str, Any]:
+        today = today or health_date()
+        last_week = today - timedelta(days=7)
+        # Match the first household opened by the user's family dashboard, including its tie-breaker.
+        primary_household = select(Household.id).where(Household.owner_user_id == UserAccount.id).order_by(
+            Household.created_at, Household.id
+        ).limit(1).correlate(UserAccount).scalar_subquery()
+        projection = select(UserAccount.username, HouseholdMember.id).select_from(UserAccount).outerjoin(
+            HouseholdMember, and_(HouseholdMember.household_id == primary_household, HouseholdMember.is_active.is_(True))
+        ).where(UserAccount.role == "USER", UserAccount.status == "ACTIVE")
+        counts: Counter[str] = Counter()
+        current: Counter[str] = Counter()
+        previous: Counter[str] = Counter()
+        with Session(self.engine) as session:
+            for username, member_id in session.execute(projection):
+                counts[username] += int(member_id is not None)
+                if member_id is not None:
+                    current[username] += int(health_history(member_id, today, days=1)[0]["score"])
+                    previous[username] += int(health_history(member_id, last_week, days=1)[0]["score"])
+
+        def average_score(total: int, count: int) -> float:
+            return floor(10 * total / count + 0.5) / 10
+
+        def positions(totals: Counter[str]) -> dict[str, int]:
+            values = {name: (average_score(totals[name], count) if sort_by == "average" else totals[name])
+                      for name, count in counts.items() if count}
+            ranks = {}
+            by_value = {}
+            for place, name in enumerate(sorted(values, key=values.__getitem__, reverse=True), 1):
+                ranks[name] = by_value.setdefault(values[name], place)
+            return ranks
+
+        ranks, old_ranks = positions(current), positions(previous)
+        items = [
+            {"username": name, "member_count": counts[name], "rank": ranks.get(name),
+             "score": current[name] if counts[name] else None,
+             "average_score": average_score(current[name], counts[name]) if counts[name] else None,
+             "rank_change": old_ranks[name] - ranks[name] if name in ranks else None}
+            for name in sorted(counts, key=lambda name: (ranks.get(name, len(counts) + 1), name))
+        ]
+        return {"as_of": today.isoformat(), "items": items}
 
     def create_household(self, user_id: str, name: str) -> dict[str, Any]:
         with Session(self.engine) as session:
@@ -249,7 +365,9 @@ class HouseholdHealthStore:
         with Session(self.engine) as session:
             household = session.scalar(select(Household).where(Household.id == household_id, Household.owner_user_id == user_id))
             if household is None: return None
-            members = session.scalars(select(HouseholdMember).where(HouseholdMember.household_id == household_id).order_by(HouseholdMember.created_at)).all()
+            members = session.scalars(select(HouseholdMember).where(
+                HouseholdMember.household_id == household_id, HouseholdMember.is_active.is_(True)
+            ).order_by(HouseholdMember.created_at, HouseholdMember.id)).all()
             result = self._household(household)
             result["members"] = [self._member(member, list(session.scalars(select(MemberHealthGoal.goal_code).where(
                 MemberHealthGoal.member_id == member.id, MemberHealthGoal.active.is_(True)
@@ -414,24 +532,12 @@ class HouseholdHealthStore:
                 Appliance.household_id == household_id).order_by(Appliance.created_at)
             ).all()]
 
-    def all_appliances(self) -> list[dict[str, Any]]:
-        """管理员视角：跨家庭汇总已登记厨电，便于核对适配能力与启停状态。"""
+    def delete_appliance(self, user_id: str, household_id: str, appliance_id: str) -> bool:
         with Session(self.engine) as session:
-            rows = session.execute(
-                select(Appliance, Household.name).join(Household, Appliance.household_id == Household.id)
-                .order_by(Household.name, Appliance.category)
-            ).all()
-            return [{**self._appliance(item), "household_name": household_name} for item, household_name in rows]
-
-    def set_appliance_status(self, appliance_id: str, status: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.get(Appliance, appliance_id)
-            if row is None:
-                return None
-            row.status = status
+            owned = select(Household.id).where(Household.owner_user_id == user_id, Household.id == household_id)
+            result = session.execute(delete(Appliance).where(Appliance.id == appliance_id, Appliance.household_id.in_(owned)))
             session.commit()
-            session.refresh(row)
-            return self._appliance(row)
+            return result.rowcount == 1
 
     def rules(self, active_only: bool = True) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
@@ -460,18 +566,10 @@ class HouseholdHealthStore:
                 HealthReport.status == "NEEDS_CONFIRMATION")) or 0)
             parsed = int(session.scalar(select(func.count()).select_from(HealthReport).where(
                 HealthReport.error_message.is_(None))) or 0)
-            metric_rows = session.scalars(select(HealthMetricRecord.metric_code).where(
-                HealthMetricRecord.confirmed_by_user.is_(True),
-                HealthMetricRecord.abnormal_flag.in_(["HIGH", "LOW"]),
-            )).all()
-            distribution: dict[str, int] = {}
-            for code in metric_rows: distribution[code] = distribution.get(code, 0) + 1
             return {
                 "reports_total": report_total, "reports_confirmed": confirmed,
                 "reports_pending_confirmation": pending,
                 "parse_success_rate": round(parsed / report_total, 4) if report_total else None,
-                "attention_distribution": [{"metric_code": key, "count": value}
-                                           for key, value in sorted(distribution.items())],
                 "privacy_mode": "AGGREGATED_ONLY",
             }
 
@@ -505,13 +603,60 @@ class HouseholdHealthStore:
             return self._plan(item) if item is not None else None
 
     def save_household_plan(self, user_id: str, household_id: str, participant_ids: list[str], query: str,
-                            result: dict[str, Any]) -> str:
+                            result: dict[str, Any], *, conversation_key: str | None = None) -> str:
+        plan_id = (f"household-plan-{uuid.uuid5(uuid.NAMESPACE_URL, conversation_key).hex}"
+                   if conversation_key else _id("household-plan"))
         with Session(self.engine) as session:
-            item = HouseholdMealPlan(id=_id("household-plan"), household_id=household_id, created_by=user_id,
-                                     participant_ids=participant_ids, query=query,
-                                     shared_recipe_ids=[str(x.get("recipe_id")) for x in result.get("shared_dishes", [])],
-                                     member_adjustments={x["member_id"]: x for x in result.get("member_adjustments", [])},
-                                     conflict_explanations=result.get("conflict_explanations", []),
-                                     evidence=result.get("evidence", []))
-            session.add(item); session.commit()
-            return item.id
+            if conversation_key:
+                if self.engine.dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                else:
+                    session.scalar(select(Household.id).where(Household.id == household_id).with_for_update())
+            item = session.get(HouseholdMealPlan, plan_id) if conversation_key else None
+            if item is None:
+                item = HouseholdMealPlan(id=plan_id, household_id=household_id, created_by=user_id, query=query)
+                session.add(item)
+            item.participant_ids = list(dict.fromkeys(participant_ids))
+            item.shared_recipe_ids = [str(dish["recipe_id"]) for dish in result["shared_dishes"]]
+            item.member_adjustments = {row["member_id"]: row for row in result.get("member_adjustments", [])}
+            item.conflict_explanations = result.get("conflict_explanations", [])
+            item.evidence = result.get("evidence", [])
+            session.commit()
+            return plan_id
+
+    def recent_household_recipe_counts(
+        self,
+        household_id: str,
+        *,
+        days: int = 3,
+        limit: int = 8,
+        exclude_conversation_key: str | None = None,
+        exclude_recipe_ids: list[str] | set[str] | None = None,
+    ) -> dict[str, int]:
+        """统计家庭近期共餐方案中已推荐菜品的频次（排除当前会话），用于新对话软降权。"""
+        cutoff = utcnow() - timedelta(days=max(1, int(days)))
+        current_plan_id = (
+            f"household-plan-{uuid.uuid5(uuid.NAMESPACE_URL, exclude_conversation_key).hex}"
+            if exclude_conversation_key else None
+        )
+        excluded = {str(item) for item in (exclude_recipe_ids or ()) if item}
+        with Session(self.engine) as session:
+            stmt = (
+                select(HouseholdMealPlan.id, HouseholdMealPlan.shared_recipe_ids)
+                .where(
+                    HouseholdMealPlan.household_id == household_id,
+                    HouseholdMealPlan.created_at >= cutoff,
+                )
+                .order_by(HouseholdMealPlan.created_at.desc())
+                .limit(max(1, min(30, int(limit))))
+            )
+            rows = session.execute(stmt).all()
+        counts: Counter[str] = Counter()
+        for plan_id, recipe_ids in rows:
+            if current_plan_id and plan_id == current_plan_id:
+                continue
+            for recipe_id in set(recipe_ids or ()):
+                rid = str(recipe_id)
+                if rid and rid not in excluded:
+                    counts[rid] += 1
+        return dict(counts)

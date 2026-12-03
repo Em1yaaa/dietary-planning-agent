@@ -16,6 +16,23 @@ except ImportError:  # pragma: no cover - exposed through the status endpoint
 
 
 DATASET = "fotile-dietary-v1"
+RECIPE_TARGETS = {
+    "USES": "FotileIngredient",
+    "COOKED_BY": "FotileCookingMethod",
+    "SUITABLE_FOR_MEAL": "FotileMealType",
+    "HAS_TASTE": "FotileTaste",
+    "HAS_NUTRITION_ROLE": "FotileNutritionRole",
+    "SUITABLE_FOR_POPULATION": "FotilePopulation",
+    "TAGGED_AS": "FotileTag",
+    "FROM_SOURCE": "FotileSource",
+}
+RECIPE_SEARCH_TARGETS = {
+    **RECIPE_TARGETS,
+    "CONTAINS": "FotileIngredient",
+    "SUITABLE_FOR_FOOD": "FotileSymptom",
+    "TABOO_FOR_FOOD": "FotileSymptom",
+    "RESTRICTED_FOR": "FotileSymptom",
+}
 NODE_LABELS = {
     "FotileRecipe": "recipe",
     "FotileIngredient": "ingredient",
@@ -136,9 +153,7 @@ class Neo4jKnowledgeGraph:
         return list(result.records if hasattr(result, "records") else result[0])
 
     def status(self, local: dict[str, int] | None = None) -> dict[str, Any]:
-        # 未连接图数据库时用本地库规模兜底，避免管理页显示为全 0 而看不出数据量。
-        fallback = {"recipes": int((local or {}).get("recipes", 0)),
-                    "users": int((local or {}).get("users", 0))}
+        fallback_recipes = int((local or {}).get("recipes", 0))
         if not self.configured:
             message = (
                 "Neo4j 尚未配置"
@@ -150,8 +165,7 @@ class Neo4jKnowledgeGraph:
                 "connected": False,
                 "fallback": True,
                 "database": self.settings.database,
-                "recipes": fallback["recipes"],
-                "users": fallback["users"],
+                "recipes": fallback_recipes,
                 "nodes": 0,
                 "relationships": 0,
                 "message": f"{message}；当前展示本地菜谱库规模，图谱统计需启动 neo4j 服务后可用。",
@@ -160,17 +174,15 @@ class Neo4jKnowledgeGraph:
             self._get_driver().verify_connectivity()
             records = self._execute(
                 """
-                MATCH (n) WHERE n.dataset = $dataset
-                WITH count(n) AS nodes
-                OPTIONAL MATCH (source)-[relationship]->(target)
-                WHERE source.dataset = $dataset AND target.dataset = $dataset
-                WITH nodes, count(relationship) AS relationships
-                OPTIONAL MATCH (recipe:FotileRecipe {dataset: $dataset})
-                WITH nodes, relationships, count(recipe) AS recipes
-                OPTIONAL MATCH (profile:FotileUser {dataset: $dataset})
-                RETURN nodes, relationships, recipes, count(profile) AS users
+                MATCH (recipe:FotileRecipe {dataset: $dataset})
+                WHERE size(labels(recipe)) = 1
+                OPTIONAL MATCH (recipe)-[relationship]->(target {dataset: $dataset})
+                WHERE labels(target) = [$targets[type(relationship)]]
+                WITH count(DISTINCT recipe) AS recipes, count(DISTINCT target) AS targets,
+                     count(relationship) AS relationships
+                RETURN recipes + targets AS nodes, relationships, recipes
                 """,
-                {"dataset": DATASET},
+                {"dataset": DATASET, "targets": RECIPE_TARGETS},
             )
             row = dict(records[0]) if records else {}
             return {
@@ -179,22 +191,20 @@ class Neo4jKnowledgeGraph:
                 "fallback": False,
                 "database": self.settings.database,
                 "recipes": int(row.get("recipes", 0)),
-                "users": int(row.get("users", 0)),
                 "nodes": int(row.get("nodes", 0)),
                 "relationships": int(row.get("relationships", 0)),
                 "message": "Neo4j 图数据库已连接",
             }
-        except Exception as exc:  # noqa: BLE001 - status must report every driver/network failure safely
+        except Exception:  # status remains available during driver/network failures
             return {
                 "configured": True,
                 "connected": False,
                 "fallback": True,
                 "database": self.settings.database,
-                "recipes": fallback["recipes"],
-                "users": fallback["users"],
+                "recipes": fallback_recipes,
                 "nodes": 0,
                 "relationships": 0,
-                "message": f"Neo4j 连接失败：{exc}；当前展示本地菜谱库规模，图谱统计需启动 neo4j 服务后可用。",
+                "message": "Neo4j 连接失败，当前展示本地菜谱库规模。",
             }
 
     @staticmethod
@@ -722,15 +732,13 @@ class Neo4jKnowledgeGraph:
         records: list[Any], recipe_ids: list[str], edge_limit: int,
     ) -> list[Any]:
         """Round-robin edges so a verbose recipe cannot starve later recipes."""
-        relation_order = (
-            "USES", "COOKED_BY", "SUITABLE_FOR_MEAL", "HAS_TASTE",
-            "HAS_NUTRITION_ROLE", "SUITABLE_FOR_POPULATION", "TAGGED_AS", "FROM_SOURCE",
-        )
+        relation_order = tuple(RECIPE_TARGETS)
         buckets: dict[str, list[Any]] = {recipe_id: [] for recipe_id in recipe_ids}
         for record in records:
             values = dict(record)
             recipe_id = str(values.get("recipeId", ""))
-            if recipe_id in buckets:
+            expected_label = RECIPE_TARGETS.get(values.get("relationshipType"))
+            if recipe_id in buckets and expected_label and values.get("targetLabel") == expected_label:
                 buckets[recipe_id].append(record)
         for recipe_id, bucket in buckets.items():
             typed: dict[str, list[Any]] = {kind: [] for kind in relation_order}
@@ -767,20 +775,23 @@ class Neo4jKnowledgeGraph:
         recipe_records = self._execute(
             """
             MATCH (recipe:FotileRecipe {dataset: $dataset})
-            OPTIONAL MATCH (recipe)-[]->(entity)
+            WHERE size(labels(recipe)) = 1
+            OPTIONAL MATCH (recipe)-[relationship]->(entity {dataset: $dataset})
+            WHERE labels(entity) = [$targets[type(relationship)]]
             WITH recipe,
-                 collect(CASE WHEN entity:FotileIngredient THEN entity.name ELSE NULL END) AS ingredientNames,
+                 collect(DISTINCT CASE WHEN entity:FotileIngredient THEN entity.name ELSE NULL END) AS ingredientNames,
                  collect(entity.name) AS relatedNames
             WHERE $query = ""
                OR toLower(recipe.name) CONTAINS toLower($query)
                OR any(name IN ingredientNames WHERE toLower(name) CONTAINS toLower($query))
                OR any(name IN relatedNames WHERE name IS NOT NULL AND toLower(name) CONTAINS toLower($query))
-            RETURN properties(recipe) AS recipe, ingredientNames
+            RETURN recipe { .id, .name, .minutes, .source_row } AS recipe, ingredientNames
             ORDER BY recipe.source_row, recipe.name
             LIMIT $recipeLimit
             """,
             {
                 "dataset": DATASET,
+                "targets": RECIPE_SEARCH_TARGETS,
                 "query": query.strip(),
                 "recipeLimit": max(1, min(recipe_limit, 30)),
             },
@@ -808,16 +819,16 @@ class Neo4jKnowledgeGraph:
             return {"nodes": [], "edges": [], "summary": status, "query": query}
         relation_records = self._execute(
             """
-            MATCH (recipe:FotileRecipe {dataset: $dataset})-[relationship]->(target)
-            WHERE recipe.id IN $recipeIds
-              AND type(relationship) IN ["USES", "TAGGED_AS", "COOKED_BY", "FROM_SOURCE",
-                 "SUITABLE_FOR_MEAL", "HAS_TASTE", "SUITABLE_FOR_POPULATION", "HAS_NUTRITION_ROLE"]
+            MATCH (recipe:FotileRecipe {dataset: $dataset})-[relationship]->(target {dataset: $dataset})
+            WHERE size(labels(recipe)) = 1 AND recipe.id IN $recipeIds
+              AND labels(target) = [$targets[type(relationship)]]
             RETURN recipe.id AS recipeId, type(relationship) AS relationshipType,
-                   labels(target)[0] AS targetLabel, properties(target) AS target
+                   labels(target)[0] AS targetLabel, target { .key, .name, .category } AS target
             ORDER BY recipe.source_row, relationshipType, target.name
             """,
             {
                 "dataset": DATASET,
+                "targets": RECIPE_TARGETS,
                 "recipeIds": recipe_ids,
             },
         )
@@ -825,13 +836,14 @@ class Neo4jKnowledgeGraph:
         edges: list[dict[str, Any]] = []
         for index, record in enumerate(relation_records):
             values = dict(record)
+            relationship_type = str(values["relationshipType"])
+            target_label = str(values["targetLabel"])
             target = dict(values["target"])
             target_key = str(target["key"])
             target_id = f"entity:{target_key}"
-            target_type = NODE_LABELS.get(str(values["targetLabel"]), "entity")
+            target_type = NODE_LABELS[target_label]
             properties = {
-                key: value for key, value in target.items()
-                if key not in {"key", "dataset"}
+                key: target[key] for key in ("name", "category") if target.get(key) is not None
             }
             nodes.setdefault(target_id, {
                 "id": target_id,
@@ -839,7 +851,6 @@ class Neo4jKnowledgeGraph:
                 "type": target_type,
                 "properties": properties,
             })
-            relationship_type = str(values["relationshipType"])
             edges.append({
                 "id": f"edge:{index}:{values['recipeId']}:{target_key}",
                 "source": f"recipe:{values['recipeId']}",
@@ -906,8 +917,6 @@ class Neo4jKnowledgeGraph:
         status = self.status()
         if not status["connected"]:
             raise KnowledgeGraphUnavailable(status["message"])
-        if status["users"] == 0:
-            return {"nodes": [], "edges": [], "summary": status, "query": query}
         normalized_query = query.strip()
         profile_id_only = normalized_query.startswith("用户")
         if normalized_query.startswith("用户"):

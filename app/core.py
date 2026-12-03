@@ -4,7 +4,6 @@ import csv
 import hashlib
 import json
 import math
-import os
 import re
 import time
 import urllib.request
@@ -109,7 +108,7 @@ class CookingStepParser:
     @staticmethod
     def parse(value: str) -> list[dict[str, Any]]:
         output = []
-        for index, text in enumerate(filter(None, re.split(r"(?:\d+[.、]|[；;\n])", value or "")), 1):
+        for index, text in enumerate(filter(None, re.split(r"(?<![\d.])\d+[.、](?!\d)|[；;\n]", value or "")), 1):
             temp = re.search(r"(\d{2,3})\s*℃", text)
             minutes = re.search(r"(\d+)\s*分钟", text)
             method = next((x for x in ("烤", "蒸", "煮", "炒", "煎", "炖", "焖", "炸") if x in text), None)
@@ -120,13 +119,59 @@ class CookingStepParser:
 
 
 class CookingTimeEstimator:
-    @staticmethod
-    def estimate(steps: list[dict[str, Any]], methods: list[str]) -> tuple[int, float]:
-        explicit = [x["minutes"] for x in steps if x["minutes"]]
-        if explicit:
-            return max(explicit), 0.9
+    _number = r"(?:\d+(?:\.\d+)?|半|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])"
+    _duration = re.compile(rf"({_number})(?:\s*[-~～至到—]\s*({_number}))?\s*(个?小时|分钟|秒钟?)")
+    _numerals = dict(zip("半一两二三四五六七八九", (.5, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
+    _hands_on = re.compile(r"切(?:成)?(?:小)?[片丁条块碎]|打散|搅匀|揉成|翻炒|煸炒|炒熟|捏成|去皮|剥壳")
+
+    @classmethod
+    def _value(cls, number: str) -> float:
+        if "十" in number:
+            tens, ones = number.split("十")
+            return cls._numerals.get(tens, 1) * 10 + cls._numerals.get(ones, 0)
+        return cls._numerals[number] if number in cls._numerals else float(number)
+
+    @classmethod
+    def estimate(cls, steps: list[dict[str, Any]], methods: list[str]) -> tuple[int, float]:
         base = {"炖": 45, "蒸": 25, "烤": 30, "煮": 20, "炒": 15, "煎": 15, "炸": 25}
-        return max([base.get(x, 20) for x in methods] or [20]), 0.45
+        fallback = max([base.get(x, 20) for x in methods] or [20])
+        elapsed = 0.0
+        last_stage = 0.0
+        prep = 0
+        untimed_device = False
+        for index, step in enumerate(steps):
+            text = step.get("text", "")
+            if "开始烹饪" in text:
+                instructions = text + " ".join(s.get("text", "") for s in steps[index + 1:index + 2])
+                untimed_device |= not bool(cls._duration.search(instructions))
+            for clause in re.split(r"[；;。]", text):
+                clause = re.split(r"保质期|冷藏保存|冷冻保存|可保存", clause, maxsplit=1)[0]
+                duration = 0.0
+                for match in cls._duration.finditer(clause):
+                    number = match[2] or match[1]
+                    n = cls._value(number)
+                    unit = match[3]
+                    duration += n * (60 if "小时" in unit else 1 / 60 if "秒" in unit else 1)
+                if not duration and re.search(r"(?:浸泡|泡发|腌制|发酵|冷藏).{0,6}(?:过夜|一夜)|提前一晚.{0,6}(?:泡|腌)", clause):
+                    duration = 8 * 60
+                if duration:
+                    if re.search(r"与此同时|同时进行|同时另", clause):
+                        elapsed += max(0.0, duration - last_stage)
+                        last_stage = max(last_stage, duration)
+                    else:
+                        elapsed += duration
+                        last_stage = duration
+                elif cls._hands_on.search(clause):
+                    prep += 2
+        raw_steps = " ".join(step.get("text", "") for step in steps)
+        if re.search(r"揉面|揉成面团", raw_steps) and not re.search(r"烤箱|烘烤|蒸熟|蒸制|煮熟|下锅|煎至|炸至|开始烹饪", raw_steps):
+            # 资料只到面团阶段，已有计时不能作为成品上桌时间。
+            return max(fallback, math.ceil(elapsed + prep)), 0.0
+        if elapsed:
+            if untimed_device:
+                elapsed += fallback
+            return math.ceil(elapsed + prep), 0.7
+        return fallback, 0.45
 
 
 @dataclass(slots=True)
@@ -173,6 +218,11 @@ class RecipeDataAdapter:
         groups = TagClassifier.classify(row.get("label", ""))
         methods = list(dict.fromkeys(x["method"] for x in steps if x["method"]))
         minutes, confidence = CookingTimeEstimator.estimate(steps, methods)
+        # 有的菜谱只在食材栏标注浸泡要求，取下界避免与步骤中的同一段等待重复累加。
+        for prep_note in re.findall(r"(?:浸泡|泡发|腌制)[^；;（）()，,]{0,14}", row["食材清单"]):
+            wait, _ = CookingTimeEstimator.estimate([{"text": prep_note}], [])
+            if CookingTimeEstimator._duration.search(prep_note):
+                minutes = max(minutes, wait)
         return Recipe(recipe_id, row["名称"].strip(), row["食材清单"], parsed_ingredients,
                       row.get("烹饪步骤") or None, steps, row.get("label") or None, groups,
                       minutes, confidence, methods, groups["TASTE"], groups["MEAL"],
@@ -392,14 +442,17 @@ class DietaryAgent:
 
 class QwenProvider:
     def __init__(self) -> None:
-        self.api_key = os.getenv("DASHSCOPE_API_KEY")
-        self.base_url = os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.model = os.getenv("QWEN_MODEL", "qwen-plus")
+        from app.llm import bailian_models, text_endpoint
+
+        self.model = bailian_models().primary
+        self.endpoint = text_endpoint()
+        self.api_key = self.endpoint.api_key
+        self.base_url = self.endpoint.base_url
 
     def chat(self, messages: list[dict[str, str]]) -> str:
         if not self.api_key:
-            raise RuntimeError("DASHSCOPE_API_KEY 未配置")
-        body = json.dumps({"model": self.model, "messages": messages}).encode()
+            raise RuntimeError(f"{self.endpoint.key_env} 未配置")
+        body = json.dumps({"model": self.model, "messages": messages, **self.endpoint.thinking_options()}).encode()
         request = urllib.request.Request(self.base_url + "/chat/completions", body,
                                          {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=30) as response:

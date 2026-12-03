@@ -88,9 +88,11 @@ class DietChain:
         if provider is None:
             raise RuntimeError("no semantic provider")
         parsed, _ = provider.parse_turn(message, context)
-        local = self.service.parser.parse(message, [], False)
+        menu = self._lookup_recipes(context.get("current_menu_names") or [])
+        has_plan = bool(context.get("has_plan") or menu)
+        local = self.service.parser.parse(message, menu, has_plan)
         return self.service._merge_semantic_intent(  # noqa: SLF001 - 同一职责，不复制合并逻辑
-            local, parsed, [], False, message,
+            local, parsed, menu, has_plan, message,
         )
 
     def _stage_intent(self, payload: dict[str, Any]) -> dict[str, Any]:

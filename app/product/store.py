@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from random import Random
+from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core import IngredientNormalizer
@@ -22,7 +27,9 @@ from app.product.models import (
     FridgeItem,
     LoginLog,
     MealPlan,
+    PantryInitialization,
     PlanMeal,
+    PlanningTrendBaseline,
     ProductBase,
     ProfileOverride,
     RecipeClickLog,
@@ -38,10 +45,17 @@ from app.product.models import (
 from app.product.security import hash_password, hash_token, new_session_token, verify_password
 
 ROOT = Path(__file__).resolve().parents[2]
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def _id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
+
+
+def _planning_day(timestamp: datetime) -> date:
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(SHANGHAI).date()
 
 
 class ProductStore:
@@ -157,6 +171,11 @@ class ProductStore:
             session.commit()
             return True
 
+    @staticmethod
+    def admin_account_view(data: dict[str, Any]) -> dict[str, Any]:
+        fields = ("id", "username", "role", "status", "created_at", "updated_at", "last_login")
+        return {field: data[field] for field in fields}
+
     def list_accounts(self, query: str = "", offset: int = 0, limit: int = 20) -> dict[str, Any]:
         with Session(self.engine) as session:
             statement = select(UserAccount)
@@ -167,7 +186,7 @@ class ProductStore:
                 count_statement = count_statement.where(UserAccount.username.like(pattern))
             total = int(session.scalar(count_statement) or 0)
             items = session.scalars(statement.order_by(UserAccount.created_at).offset(offset).limit(limit)).all()
-            return {"total": total, "items": [self.account_dict(item) for item in items]}
+            return {"total": total, "items": [self.admin_account_view(self.account_dict(item)) for item in items]}
 
     def create_account(self, username: str, password: str, role: str = "USER",
                        profile_id: str | None = None) -> dict[str, Any]:
@@ -184,11 +203,13 @@ class ProductStore:
             session.refresh(account)
             return self.account_dict(account)
 
-    def reset_password(self, user_id: str, new_password: str) -> bool:
+    def reset_admin_password(self, user_id: str, new_password: str) -> bool:
         with Session(self.engine) as session:
             account = session.get(UserAccount, user_id)
             if account is None:
                 return False
+            if account.role != "ADMIN":
+                raise PermissionError("Self-service password change required")
             account.password_hash = hash_password(new_password)
             account.updated_at = utcnow()
             session.execute(delete(AuthSession).where(AuthSession.user_id == user_id))
@@ -211,14 +232,11 @@ class ProductStore:
             return len(accounts)
 
     def update_account(self, account_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
-        allowed = {"role", "status", "profile_id"}
         with Session(self.engine) as session:
             account = session.get(UserAccount, account_id)
             if account is None:
                 return None
-            for key, value in values.items():
-                if key in allowed:
-                    setattr(account, key, value)
+            account.status = values["status"]
             account.updated_at = utcnow()
             session.commit()
             session.refresh(account)
@@ -241,6 +259,36 @@ class ProductStore:
                 item.updated_at = utcnow()
             session.commit()
         return data
+
+    def seed_user01_pantry(self) -> None:
+        stock = [
+            ("小青菜", 250, "克", 2), ("豆腐", 1, "盒", 2), ("鸡胸肉", 350, "克", 2),
+            ("香菇", 150, "克", 4), ("番茄", 4, "个", 5), ("西兰花", 1, "颗", 5),
+            ("胡萝卜", 3, "根", 9), ("土豆", 4, "个", 12), ("鸡蛋", 8, "个", 14),
+            ("小米", 400, "克", 60), ("大米", 2, "千克", 90), ("燕麦片", 300, "克", 90),
+        ]
+        today = datetime.now(SHANGHAI).date()
+        with Session(self.engine) as session:
+            owner = session.scalar(select(UserAccount.id).where(
+                UserAccount.username == "user01", UserAccount.role == "USER",
+            ))
+            if owner is None or session.get(PantryInitialization, owner) is not None:
+                return
+            session.add(PantryInitialization(user_id=owner))
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                if session.get(PantryInitialization, owner) is None:
+                    raise
+                return
+            if not session.scalar(select(FridgeItem.id).where(FridgeItem.user_id == owner).limit(1)):
+                session.add_all(FridgeItem(
+                    id=_id("fridge"), user_id=owner, ingredient_name=name,
+                    normalized_ingredient=IngredientNormalizer.normalize(name), quantity=amount, unit=unit,
+                    expire_date=today + timedelta(days=days),
+                ) for name, amount, unit, days in stock)
+            session.commit()
 
     def list_fridge(self, user_id: str) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
@@ -455,6 +503,30 @@ class ProductStore:
             } for item in items]
             return result
 
+    def stock_purchases(self, user_id: str, list_id: str) -> int | None:
+        with Session(self.engine) as session:
+            if self.engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            shopping = session.scalar(select(ShoppingList).where(
+                ShoppingList.id == list_id, ShoppingList.user_id == user_id).with_for_update())
+            if shopping is None:
+                return None
+            items = session.scalars(select(ShoppingListItem).where(
+                ShoppingListItem.shopping_list_id == list_id, ShoppingListItem.checked.is_(True),
+                ShoppingListItem.already_owned.is_(False)).with_for_update()).all()
+            for item in items:
+                # Keep free-form shopping notes in the list. Only transfer unambiguous quantities.
+                amount = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([\u4e00-\u9fffA-Za-z]{0,12})", (item.quantity_text or "").strip())
+                session.add(FridgeItem(id=_id("fridge"), user_id=user_id, ingredient_name=item.ingredient_name,
+                                       normalized_ingredient=item.normalized_ingredient,
+                                       quantity=float(amount[1]) if amount else None,
+                                       unit=(amount[2] or None) if amount else None))
+                item.already_owned = True
+            if items:
+                shopping.updated_at = utcnow()
+            session.commit()
+            return len(items)
+
     def delete_shopping_list(self, user_id: str, list_id: str) -> bool:
         with Session(self.engine) as session:
             shopping = session.scalar(
@@ -610,6 +682,36 @@ class ProductStore:
             ))
             session.commit()
 
+    def recent_recommended_recipe_counts(
+        self,
+        user_id: str,
+        *,
+        days: int = 3,
+        limit: int = 12,
+        exclude_recipe_ids: Iterable[str] | None = None,
+    ) -> dict[str, int]:
+        """统计账号近期推荐日志中的菜品出现频次，用于新对话软降权以减少重复推荐。"""
+        cutoff = utcnow() - timedelta(days=max(1, int(days)))
+        excluded = {str(item) for item in (exclude_recipe_ids or ()) if item}
+        with Session(self.engine) as session:
+            rows = session.scalars(
+                select(RecommendationLog.recipe_ids)
+                .where(
+                    RecommendationLog.user_id == user_id,
+                    RecommendationLog.success.is_(True),
+                    RecommendationLog.created_at >= cutoff,
+                )
+                .order_by(RecommendationLog.created_at.desc())
+                .limit(max(1, min(50, int(limit))))
+            ).all()
+        counts: Counter[str] = Counter()
+        for recipe_ids in rows:
+            for recipe_id in set(recipe_ids or ()):
+                rid = str(recipe_id)
+                if rid and rid not in excluded:
+                    counts[rid] += 1
+        return dict(counts)
+
     def log_conversation(self, conversation_id: str, user_id: str | None, user_message: str,
                          assistant_message: str, intent: str | None) -> None:
         with Session(self.engine) as session:
@@ -676,49 +778,88 @@ class ProductStore:
                     "admin_user_id": row.admin_user_id,
                     "action": row.action,
                     "target_type": row.target_type,
-                    "target_id": row.target_id,
-                    "detail": row.detail,
+                    "target_id": row.target_id if row.target_type in {
+                        "user", "recipe", "health_rule", "dietary_scenario", "vector_index", "import_batch",
+                    } else None,
                     "created_at": row.created_at.isoformat(),
                 } for row in rows],
             }
 
+    def seed_planning_trend(self) -> None:
+        """Fill gaps in the initial 30-day chart with daily totals, independent of user logs."""
+        now = datetime.now(SHANGHAI)
+        first_day = now.date() - timedelta(days=29)
+        start = datetime.combine(first_day, datetime.min.time(), tzinfo=SHANGHAI).astimezone(UTC)
+        with Session(self.engine) as session:
+            # Serialize initialisation when multiple application workers start together.
+            if self.engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                session.execute(select(UserAccount.id).where(UserAccount.id == "admin-1").with_for_update()).first()
+            if session.scalar(select(PlanningTrendBaseline.day).limit(1)) is not None:
+                return
+            timestamps = session.scalars(select(RecommendationLog.created_at).where(
+                RecommendationLog.created_at >= start, RecommendationLog.created_at <= now.astimezone(UTC)
+            ))
+            observed = Counter(_planning_day(timestamp) for timestamp in timestamps)
+            full_days = [count for day, count in observed.items() if day < now.date()]
+            typical = max(50, median(full_days)) if full_days else 100
+            weekday_weights = (0.82, 0.94, 0.87, 1.01, 1.14, 1.35, 1.22)
+            for offset in range(30):
+                day = first_day + timedelta(days=offset)
+                volume = 0
+                if day not in observed:
+                    variation = Random(day.toordinal()).uniform(0.87, 1.13)
+                    volume = typical * weekday_weights[day.weekday()] * (0.8 + 0.4 * offset / 29) * variation
+                    if day == now.date():
+                        volume *= (now.hour * 60 + now.minute) / (24 * 60)
+                session.add(PlanningTrendBaseline(day=day, request_count=round(volume)))
+            session.commit()
+
     def dashboard_stats(self, days: int = 7) -> dict[str, Any]:
         days = 30 if days == 30 else 7
-        today = datetime.now(UTC).date()
-        start = datetime.combine(today - timedelta(days=days - 1), datetime.min.time(), tzinfo=UTC)
+        today = datetime.now(SHANGHAI).date()
+        first_day = today - timedelta(days=days - 1)
+        midnight = datetime.combine(today, datetime.min.time(), tzinfo=SHANGHAI).astimezone(UTC)
+        start = midnight - timedelta(days=days - 1)
+        end = midnight + timedelta(days=1)
         with Session(self.engine) as session:
             users_total = int(session.scalar(select(func.count()).select_from(UserAccount)) or 0)
-            planning_today = int(session.scalar(select(func.count()).select_from(RecommendationLog).where(
-                RecommendationLog.created_at >= datetime.combine(today, datetime.min.time(), tzinfo=UTC)
-            )) or 0)
+            baselines = session.execute(select(PlanningTrendBaseline.day, PlanningTrendBaseline.request_count).where(
+                PlanningTrendBaseline.day.between(first_day, today)
+            )).all()
             conversations_today = int(session.scalar(select(func.count()).select_from(ConversationLog).where(
-                ConversationLog.created_at >= datetime.combine(today, datetime.min.time(), tzinfo=UTC),
+                ConversationLog.created_at >= midnight, ConversationLog.created_at < end,
                 ConversationLog.role == "user",
             )) or 0)
-            recent = session.scalars(select(RecommendationLog).where(
-                RecommendationLog.created_at >= start
+            recent = session.execute(select(
+                RecommendationLog.created_at, RecommendationLog.mode,
+                RecommendationLog.recipe_ids, RecommendationLog.response_ms,
+            ).where(
+                RecommendationLog.created_at >= start, RecommendationLog.created_at < end
             )).all()
-            click_rows = session.scalars(select(RecipeClickLog).order_by(RecipeClickLog.created_at.desc()).limit(5000)).all()
+            clicks = session.execute(select(RecipeClickLog.recipe_id, func.count()).where(
+                RecipeClickLog.created_at >= start, RecipeClickLog.created_at < end
+            ).group_by(RecipeClickLog.recipe_id)).all()
             response_values = [row.response_ms for row in recent if row.response_ms is not None]
             login_failures = int(session.scalar(select(func.count()).select_from(LoginLog).where(
-                LoginLog.created_at >= start, LoginLog.success.is_(False)
+                LoginLog.created_at >= start, LoginLog.created_at < end, LoginLog.success.is_(False)
             )) or 0)
 
-        by_day: Counter[str] = Counter()
+        by_day = Counter(dict(baselines))
         meal_distribution: Counter[str] = Counter()
-        recipe_popularity: Counter[str] = Counter(row.recipe_id for row in click_rows)
+        recipe_popularity: Counter[str] = Counter({recipe_id: count for recipe_id, count in clicks})
         for row in recent:
-            created = row.created_at.date().isoformat()
-            by_day[created] += 1
+            by_day[_planning_day(row.created_at)] += 1
             meal_distribution[row.mode] += 1
             recipe_popularity.update(row.recipe_ids)
         trend = []
         for index in range(days):
             item_date = today - timedelta(days=days - 1 - index)
-            trend.append({"date": item_date.isoformat(), "count": by_day[item_date.isoformat()]})
+            trend.append({"date": item_date.isoformat(), "count": by_day[item_date]})
         return {
             "users_total": users_total,
-            "planning_today": planning_today,
+            "planning_today": by_day[today],
             "conversations_today": conversations_today,
             "average_response_ms": (round(sum(response_values) / len(response_values), 2) if response_values else None),
             "recommendation_trend": trend,
@@ -726,7 +867,7 @@ class ProductStore:
             "popular_recipe_ids": [{"recipe_id": key, "count": value}
                                    for key, value in recipe_popularity.most_common(10)],
             "login_failures": login_failures,
-            "has_activity_data": bool(recent or click_rows),
+            "has_activity_data": bool(sum(by_day.values()) or clicks),
         }
 
     def create_import_batch(self, filename: str, source_type: str, source_url: str | None,

@@ -73,13 +73,13 @@ class QualitativeNutritionEvaluator:
         "黄豆", "黑豆", "青豆", "毛豆", "鹰嘴豆", "芸豆", "蚕豆",
     )
     protein_exceptions: ClassVar[tuple[str, ...]] = (
-        "鸡精", "鸡腿菇", "鱼露", "鱼腥草", "蒸鱼豉油", "牛蒡", "素鸡", "素肉", "蛋糕", "蛋挞",
+        "鸡精", "鸡腿菇", "鱼露", "鱼腥草", "蒸鱼豉油", "牛蒡", "素鸡", "素肉", "蛋糕", "蛋挞", "肉桂", "肉豆蔻",
     )
     vegetable_terms: ClassVar[tuple[str, ...]] = (
         "白菜", "青菜", "生菜", "菠菜", "油菜", "菜心", "芹菜", "韭菜", "苋菜", "茼蒿", "空心菜",
         "西兰花", "花菜", "菜花", "卷心菜", "包菜", "娃娃菜", "芥蓝", "莴笋", "竹笋", "冬笋",
         "萝卜", "胡萝卜", "番茄", "西红柿", "茄子", "黄瓜", "冬瓜", "南瓜", "丝瓜", "苦瓜",
-        "西葫芦", "青椒", "彩椒", "甜椒", "辣椒", "洋葱", "香菇", "蘑菇", "金针菇", "木耳",
+        "西葫芦", "青椒", "彩椒", "甜椒", "辣椒", "洋葱", "香菇", "蘑菇", "口蘑", "金针菇", "木耳",
         "莲藕", "芦笋", "秋葵", "豆角", "四季豆", "荷兰豆", "豌豆苗", "黄豆芽", "绿豆芽",
         "蒜薹", "茭白", "荸荠", "紫甘蓝", "海带", "紫菜",
     )
@@ -125,6 +125,9 @@ class QualitativeNutritionEvaluator:
                 evidence["FRUIT"].append(name)
             if self._contains(name, self.dairy_terms):
                 evidence["DAIRY"].append(name)
+        if recipe.name.endswith(("蔬菜汁", "果蔬汁", "果汁", "奶昔", "冰沙", "蔬果汁")) or (
+                recipe.name.endswith("汁") and any(term in recipe.steps_raw for term in ("榨汁", "过滤果渣", "破壁机"))):
+            evidence["VEGETABLE"] = []
         classified = {category: list(dict.fromkeys(values)) for category, values in evidence.items() if values}
         self._classification_cache[recipe.recipe_id] = classified
         return classified
@@ -149,7 +152,6 @@ class QualitativeNutritionEvaluator:
             if role_index >= len(self.required_categories):
                 return
             role = self.required_categories[role_index]
-            search(role_index + 1, used, assigned)
             for recipe in menu:
                 if recipe.recipe_id in used or role not in self.categories(recipe):
                     continue
@@ -158,6 +160,7 @@ class QualitativeNutritionEvaluator:
                 search(role_index + 1, used, assigned)
                 used.remove(recipe.recipe_id)
                 assigned.pop(role, None)
+            search(role_index + 1, used, assigned)
 
         search(0, set(), {})
         return best
@@ -232,8 +235,9 @@ class QualitativeNutritionEvaluator:
             parts.append("未识别到油炸菜品")
         if health_goals and "减脂" in health_goals:
             parts.append("优先采用较清淡的烹饪方式以适配减脂需求")
-        if missing:
-            parts.append("建议补充" + "、".join(self.category_labels[category] for category in missing))
+        for category in missing:
+            label = self.category_labels[category]
+            parts.append(f"{label}仅出现在混合菜中，可另配一份" if category in covered else f"建议补充{label}")
         return {
             "mode": "QUALITATIVE_MEAL_STRUCTURE",
             "reference": "中国居民平衡膳食餐盘（2022）",
@@ -247,6 +251,6 @@ class QualitativeNutritionEvaluator:
             "has_vegetable": "VEGETABLE" in covered, "has_fruit": "FRUIT" in covered,
             "has_dairy": "DAIRY" in covered, "dish_classification": classifications,
             "fried_dishes": fried, "quantitative_available": False,
-            "quantitative_reason": "正式菜谱缺少可验证份量和营养成分表，不推断热量或营养素克数。",
+            "quantitative_reason": "本项评价主食、蛋白质来源与蔬菜的搭配。摄入估算与缺项详见本餐的逐人分量。",
             "summary": "，".join(parts) + "。",
         }

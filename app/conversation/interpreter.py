@@ -38,7 +38,19 @@ class TurnFrameInterpreter:
             IntentAction.ASK_ABOUT_DISH, IntentAction.ASK_ABOUT_MENU,
             IntentAction.QUERY_PLAN, IntentAction.CONFIRM, IntentAction.GENERAL_CHAT,
         }
-        resolved = self.references.resolve(message, state, menu)
+        reference_text = message
+        subject = None
+        if intent.action in {IntentAction.REPLACE_ONE, IntentAction.REPLACE_SPECIFIC_DISH}:
+            subject = re.search(r"(?:把|将)([^，,。；;]+?)(?:替换|换)(?!的)", message)
+            reference_text = subject.group(1) if subject else re.split(r"[，,。；;]", message, maxsplit=1)[0]
+        resolved = self.references.resolve(reference_text, state, menu)
+        if subject and not resolved.recipe_ids and not resolved.ambiguities:
+            aliases = [r for r in menu if reference_text in r.name and r.name in intent.target_recipe_names]
+            if len(aliases) == 1:
+                resolved.recipe_ids.append(aliases[0].recipe_id)
+                resolved.references.append(reference_text)
+            elif not re.fullmatch(r"(?:其中)?(?:一|1)(?:道|个)(?:菜)?", reference_text):
+                resolved.ambiguities.append("未能在当前菜单中定位指定菜品")
         is_query = intent.action in query_actions or bool(re.search(
             r"(?:吗|呢|为什么|多久|几分钟|辣不辣|甜不甜|是什么|有没有|适合我吗)[？?。 ]*$", message,
         ))

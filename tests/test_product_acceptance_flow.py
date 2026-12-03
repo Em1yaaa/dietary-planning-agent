@@ -7,32 +7,10 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.core import Recipe, RecipeRepository, load_profiles
+from app.core import RecipeRepository, load_profiles
 from app.product.router import create_product_router
 from app.product.store import ProductStore
-from app.recommendation import GroupMealRecommendationService, SingleMealRecommendationService
-
-
-class FakeKnowledgeGraph:
-    configured = True
-
-    def __init__(self) -> None:
-        self.recipe_ids: list[str] = []
-        self.profile_ids: list[str] = []
-
-    def status(self) -> dict[str, Any]:
-        return {"connected": True, "nodes": len(self.recipe_ids) + len(self.profile_ids)}
-
-    def sync(self) -> dict[str, Any]:
-        return {"status": "synced", "recipes": len(self.recipe_ids)}
-
-    def sync_recipe(self, recipe: Recipe) -> dict[str, Any]:
-        self.recipe_ids.append(recipe.recipe_id)
-        return {"status": "synced", "recipe_id": recipe.recipe_id}
-
-    def sync_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
-        self.profile_ids.append(str(profile["id"]))
-        return {"status": "synced", "profile_id": str(profile["id"])}
+from app.recommendation import SingleMealRecommendationService
 
 
 def _auth(client: TestClient, username: str, password: str) -> dict[str, str]:
@@ -51,15 +29,31 @@ def test_complete_user_and_admin_product_flow(tmp_path: Path, monkeypatch: Any) 
     store = ProductStore(tmp_path / "product.db")
     store.seed_accounts(profiles)
     single = SingleMealRecommendationService(repository)
-    group = GroupMealRecommendationService(repository)
-    graph = FakeKnowledgeGraph()
     product_app = FastAPI()
     product_app.include_router(
-        create_product_router(store, repository, single, profiles, graph, group)  # type: ignore[arg-type]
+        create_product_router(store, repository, single, profiles)
     )
     client = TestClient(product_app)
     user = _auth(client, "user01", "AcceptanceUser2026!")
     admin = _auth(client, "admin", "AcceptanceAdmin2026!")
+
+    # Re-running a benchmark consumes external model calls; exercise its authorization
+    # without issuing any calls or replacing the machine's actual report.
+    with monkeypatch.context() as isolated:
+        isolated.setattr("app.product.router.REPORTS", tmp_path)
+        isolated.setattr("evaluation.harness.run.main", lambda: {"status": "completed"})
+        for method, endpoint in (("GET", "/api/v1/evaluation/latest"), ("POST", "/api/v1/evaluation/run")):
+            assert client.request(method, endpoint).status_code == 401
+            assert client.request(method, endpoint, headers=user).status_code == 403
+        assert client.get("/api/v1/evaluation/latest", headers=admin).json() == {"status": "not_run"}
+        assert client.post("/api/v1/evaluation/run", headers=admin).json() == {"status": "completed"}
+        (tmp_path / "latest.json").write_text("{}", encoding="utf-8")
+        public = {"generated_at": "2026-11-30", "summary": {"ordinary": {"menus": 50}},
+                  "recipe_count": 2000, "complete_recipes": 53}
+        (tmp_path / "nutrition_acceptance.json").write_text(json.dumps({
+            **public, "records": [{"profile_id": "private-profile"}], "family": {"estimate": "private-intake"}
+        }), encoding="utf-8")
+        assert client.get("/api/v1/evaluation/latest", headers=admin).json()["nutrition_acceptance"] == public
 
     assert client.get("/api/v1/me/home", headers=user).status_code == 200
     assert client.get("/api/v1/me/profile", headers=user).json()["id"] == 1
@@ -121,7 +115,24 @@ def test_complete_user_and_admin_product_flow(tmp_path: Path, monkeypatch: Any) 
     dashboard = client.get("/api/v1/admin/dashboard", headers=admin)
     assert dashboard.status_code == 200
     assert dashboard.json()["users_total"] == 51
-    assert client.get("/api/v1/admin/users", headers=admin).status_code == 200
+    accounts = client.get("/api/v1/admin/users", params={"q": "user01"}, headers=admin).json()["items"]
+    assert len(accounts) == 1 and "profile_id" not in accounts[0]
+    account_url = f"/api/v1/admin/users/{accounts[0]['id']}"
+    assert client.patch(account_url, headers=admin, json={"profile_id": "2"}).status_code == 422
+    assert client.patch(account_url, headers=admin, json={"role": "ADMIN"}).status_code == 422
+    assert client.post("/api/v1/admin/users", headers=admin, json={
+        "username": "extra-test", "password": "long-password", "profile_id": "1",
+    }).status_code == 422
+    assert client.post(f"{account_url}/reset-password", headers=admin, json={
+        "new_password": "long-password",
+    }).status_code == 403
+    assert client.get("/api/v1/me/home", headers=admin).status_code == 403
+    assert client.get("/api/v1/me/profile", headers=admin).status_code == 403
+    recipe_info = client.get(f"/api/v1/recipes/{recipe_id}/detail", headers=admin)
+    assert recipe_info.status_code == 200 and recipe_info.json()["name"]
+    assert not {"ingredient_readiness", "recommendation_reason", "favorite"} & recipe_info.json().keys()
+    for path in ("profiles", "appliances", "conversations/test/trace"):
+        assert client.get(f"/api/v1/admin/{path}", headers=admin).status_code == 404
     assert client.patch(
         f"/api/v1/admin/recipes/{recipe_id}", headers=admin, json={"active": False}
     ).status_code == 200
@@ -130,15 +141,16 @@ def test_complete_user_and_admin_product_flow(tmp_path: Path, monkeypatch: Any) 
         f"/api/v1/admin/recipes/{recipe_id}", headers=admin, json={"active": True}
     ).status_code == 200
 
-    # 菜谱导入/审核功能已按产品决定下线（前端"数据导入"页与管理端导入接口一并移除），
-    # 验收流只保留运营侧能力：索引刷新、图谱同步、日志查询。
     refreshed = client.post("/api/v1/admin/vector-index/refresh", headers=admin)
     assert refreshed.status_code == 200
     assert refreshed.json()["documents"] > 0
-    assert client.post("/api/v1/admin/knowledge-graph/sync", headers=admin).status_code == 200
+    assert client.post("/api/v1/admin/knowledge-graph/sync", headers=admin).status_code == 404
+    store.log_admin_action("admin-1", "UPDATE_PROFILE", "profile", "private-id", {"private": "record"})
     logs = client.get("/api/v1/admin/logs", headers=admin)
     assert logs.status_code == 200
-    assert any(entry["action"] in {"REFRESH_VECTOR_INDEX", "SYNC_NEO4J"}
-               for entry in logs.json()["items"])
+    entries = logs.json()["items"]
+    assert any(entry["action"] == "REFRESH_VECTOR_INDEX" for entry in entries)
+    assert all("detail" not in entry for entry in entries)
+    assert next(entry for entry in entries if entry["action"] == "UPDATE_PROFILE")["target_id"] is None
 
     assert client.delete(f"/api/v1/fridge/{item_id}", headers=user).status_code == 200

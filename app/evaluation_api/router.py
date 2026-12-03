@@ -84,7 +84,7 @@ def create_evaluation_router(repository, profiles, recommender, provider) -> API
     @router.get("/v1/evaluation/health")
     async def health():
         return {"status": "ok", "api_release": "competition-2026-10-08", "recipes": len(repository.recipes),
-                "users": len(profiles), "session_storage": "sqlite", "nutrition_mode": "qualitative",
+                "users": len(profiles), "session_storage": "sqlite", "nutrition_mode": "INGREDIENT_PORTION_ESTIMATE",
                 "authentication_required": bool(os.getenv("EVALUATION_API_KEY"))}
 
     @router.get("/v1/recipes")

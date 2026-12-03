@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, ClassVar
 
-from app.health import HealthRuleRegistry
+from app.health import HealthRuleRegistry, partially_cooked_egg, requires_cooked_eggs
 
 
 class ConstraintLevel(str, Enum):
@@ -84,6 +84,9 @@ class ConstraintCompiler:
     def compile(self, profile: dict[str, Any] | None, query: str, memory: list[CompiledConstraint] | None = None) -> list[CompiledConstraint]:
         items: list[dict[str, Any]] = []
         if profile:
+            if any(requires_cooked_eggs(p) for p in [profile, *(profile.get("_participant_profiles") or [])]):
+                items.append({"type": "FOOD_SAFETY", "target": "半熟蛋", "operator": "EXCLUDE",
+                              "level": "HARD", "source": "PROFILE", "user_id": str(profile.get("id"))})
             for allergen in profile.get("过敏食材", []):
                 items.append({"type": "ALLERGEN", "target": allergen, "operator": "EXCLUDE", "level": "HARD",
                               "source": "PROFILE", "user_id": str(profile.get("id"))})
@@ -159,6 +162,8 @@ class ConstraintValidator:
             if constraint.level != ConstraintLevel.HARD:
                 continue
             if constraint.type == "SPICY" and any("辣" in (recipe.labels_raw or "") for recipe in menu):
+                violations.append(constraint.constraint_id)
+            if constraint.type == "FOOD_SAFETY" and constraint.target == "半熟蛋" and any(map(partially_cooked_egg, menu)):
                 violations.append(constraint.constraint_id)
         return {"passed": not violations, "violations": violations}
 

@@ -12,8 +12,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, ClassVar
 
+from app.conversation import ConversationState
 from app.conversation.dish_groups import dish_family_key
+from app.conversation.intent import ConversationIntentParser
 from app.conversation.nutrition import QualitativeNutritionEvaluator, is_primary_staple
+from app.conversation.patch import ConversationStatePatcher
+from app.conversation.validation import CurrentMenuValidator, FinalConstraintValidator
 from app.core import IngredientNormalizer, Recipe, RecipeDataAdapter, RecipeRepository
 from app.planner.dish_profile import DishProfileBook
 from app.planner.composer import _protein_family
@@ -22,16 +26,14 @@ from app.recommendation import RecommendationEligibilityPolicy, SingleMealRecomm
 
 
 class RecipeImageService:
-    """Resolve trusted photos or build a compact, recipe-specific local SVG cover."""
+    """Use an editor's override, then the asset matched to this exact recipe record."""
 
-    curated_names: ClassVar[list[str]] = [
-        "秋梨膏", "蔬菜焗蝴蝶面", "牛筋彩椒串", "家常鲈鱼", "红糖姜枣茶", "杏仁瓦片小饼干",
-        "蚝油生菜", "脆香猪排", "蒸菜卷", "咸肉蒸蛋", "水果奶昔", "清蒸海蛎子",
-    ]
-    curated: ClassVar[dict[str, str]] = {
-        name: f"/assets/images/recipes/recipe-{index:02d}.jpg"
-        for index, name in enumerate(curated_names, 1)
-    }
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def catalog() -> dict[str, dict[str, Any]]:
+        path = Path(__file__).with_name("recipe_images.json")
+        return json.loads(path.read_text(encoding="utf-8"))
+
     placeholder = "/assets/images/recipes/recipe-placeholder.svg"
 
     palettes: ClassVar[tuple[tuple[tuple[str, ...], tuple[str, str, str, str]], ...]] = (
@@ -106,8 +108,17 @@ class RecipeImageService:
             return {"url": extension["local_image"], "source": extension.get("image_source") or "管理员上传"}
         if extension.get("image_url"):
             return {"url": extension["image_url"], "source": extension.get("image_source") or "已审核外部图片"}
-        if recipe.name in self.curated:
-            return {"url": self.curated[recipe.name], "source": "本地菜品图片"}
+        asset = self.catalog().get(recipe.recipe_id)
+        if asset and asset["name"] == recipe.name:
+            prefix = "/assets/images/recipes/"
+            return {
+                "url": prefix + asset["file"],
+                "thumbnail_url": prefix + asset.get("thumb", asset["file"]),
+                "source": asset["provider"],
+                "source_url": asset.get("page"),
+                "author": asset.get("author"),
+                "kind": asset["kind"],
+            }
         return {
             "url": self._generated_cover(
                 recipe.recipe_id,
@@ -117,6 +128,7 @@ class RecipeImageService:
                 recipe.estimated_cooking_time,
             ),
             "source": "菜谱专属本地封面",
+            "kind": "cover",
         }
 
 
@@ -232,7 +244,7 @@ class RecipePresenter:
         matches = [goal for goal in goals if goal in recipe.health_tags]
         if matches:
             return f"与当前“{'、'.join(matches[:2])}”目标相符，并已通过忌口与过敏检查。"
-        return "符合当前用餐需求，并已通过忌口、过敏与菜谱真实性检查。"
+        return "已核对菜谱来源及档案中的忌口和过敏食材。"
 
 
 class MultiDayPlanner:
@@ -256,6 +268,24 @@ class MultiDayPlanner:
         self.presenter = presenter
         self.nutrition = QualitativeNutritionEvaluator()
         self.book = DishProfileBook.from_repository(repository)
+        self.menu_validator = CurrentMenuValidator(recommender)
+
+    def annotate_meals(self, meals: list[dict[str, Any]], query: str) -> None:
+        pending = [meal for meal in meals if any("matched_requirements" not in dish for dish in meal["menu"])]
+        if not pending:
+            return
+        intent = ConversationIntentParser(self.menu_validator.ontology).parse(query, [], False)
+        state = ConversationState("plan")
+        ConversationStatePatcher().apply(state, intent, 1)
+        state.excluded_categories.update(intent.exclude_categories)
+        final = FinalConstraintValidator(self.menu_validator)
+        for meal in pending:
+            state.meal_type = meal["meal_type"]
+            dishes = [(dish, self.repository.get(dish["recipe_id"])) for dish in meal["menu"]]
+            validation = final.validate([recipe for _, recipe in dishes if recipe], {}, state)
+            for dish, recipe in dishes:
+                if recipe and "matched_requirements" not in dish:
+                    dish["matched_requirements"] = self.menu_validator.matched_requirements(recipe, state, validation)
 
     def _is_servable(self, recipe: Recipe, meal_type: str,
                      exclude_terms: list[str] | None = None,
@@ -389,6 +419,7 @@ class MultiDayPlanner:
                     method_frequency.update(recipe.cooking_methods)
                     protein_frequency.update(self._protein_groups(recipe))
                 assessment = self.nutrition.evaluate(selected, set(map(str, profile.get("健康需求", []))))
+                intake = self.recommender.nutrition.calculate(selected, [profile], meal_type)
                 menu = [self.presenter.present(
                     recipe, profile, fridge_items,
                     self.recommender._menu_item(recipe, profile, query, list(map(str, profile.get("过敏食材", []))), [], []),
@@ -396,8 +427,12 @@ class MultiDayPlanner:
                 meals.append({
                     "date": meal_date.isoformat(), "meal_type": meal_type,
                     "recipe_ids": [recipe.recipe_id for recipe in selected], "menu": menu,
-                    "nutrition": {**assessment, "numeric_nutrition": None},
+                    "nutrition": {**assessment, "intake_plan": intake,
+                                  "quantitative_available": intake["quantitative_available"],
+                                  "numeric_nutrition": intake["participants"][0]["known_intake"]
+                                  if intake["quantitative_available"] else None},
                 })
+        self.annotate_meals(meals, query)
         daily = []
         for day_index in range(days):
             day = (start + timedelta(days=day_index)).isoformat()

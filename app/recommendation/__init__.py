@@ -9,8 +9,10 @@ from app.constraint import ConstraintCompiler, ConstraintConflictDetector, Const
 from app.conversation.nutrition import QualitativeNutritionEvaluator
 from app.core import AllergenValidator, Recipe, RecipeAuthenticityGuard, RecipeRepository
 from app.health import HealthRuleRegistry
-from app.nutrition import NutritionCalculator, NutritionEvaluator
-from app.optimization import BanquetOptimizer, CompatibilityMatrix
+from app.nutrition import (NutritionCalculator, NutritionEvaluator, diners, eligible, general_meal_request,
+                           meal_from_query, plan_nutrition_for, wants_nutrition_planning)
+from app.nutrition.ingredients import has_complete_batch
+from app.optimization import HouseholdMenuOptimizer, CompatibilityMatrix
 from app.rag import HealthAwareReranker, HybridRetriever
 
 
@@ -219,10 +221,45 @@ class SingleMealRecommendationService:
                 pinned.append(match)
         recipes = self.qualitative_nutrition.select_balanced(selection_candidates, dish_count, pinned)
         retrieval_ms = (time.perf_counter()-started)*1000
-        nutrition = self.nutrition.calculate(recipes)
+        nutrition_started = time.perf_counter()
+        people = diners(profile, int(profile.get("participant_count") or 1), profile.get("participant_contexts") or [])
+        meal = meal_type or meal_from_query(query)
+        if not previous_ids and dish_count <= 12 and plan_nutrition_for(query, meal):
+            from app.planner.dish_profile import DishProfileBook
+            book = DishProfileBook.from_repository(self.repository)
+            roles = self.qualitative_nutrition.assign_required_roles(recipes)
+            def menu_goals(menu):
+                return {goal for dish in menu for goal in self._matched_health_goals(dish, profile)}
+            existing_goals = menu_goals(recipes)
+            # Scenario, allergen, taboo and health filters have already narrowed allowed.
+            # Explicit taste/ingredient cues retain their original retrieval priority.
+            nutrition_focus = wants_nutrition_planning(query)
+            stay_in_pool = not nutrition_focus and not general_meal_request(query)
+            pool = selection_candidates if (stay_in_pool or requested or available or scenario_terms or exclude_tags or time_limit) else [
+                *selection_candidates, *allowed]
+            def accepts(trial):
+                return (roles.keys() <= self.qualitative_nutrition.assign_required_roles(trial).keys()
+                        and existing_goals <= menu_goals(trial)
+                        and hard_validator.validate(trial, constraints)["passed"])
+            def compatible(original, option):
+                if time_limit and option.estimated_cooking_time > time_limit:
+                    return False
+                if not {m for m in original.cooking_methods if m in query} <= set(option.cooking_methods):
+                    return False
+                requested_tags = {tag for tags in original.tags.values() for tag in tags if tag in query}
+                if not requested_tags <= {tag for tags in option.tags.values() for tag in tags}:
+                    return False
+                if roles.get("VEGETABLE") == original.recipe_id:
+                    return book.of(option).course == "VEG_SIDE" and "VEGETABLE" in self.qualitative_nutrition.categories(option)
+                return book.of(original).course == book.of(option).course
+            refined = self.nutrition.refine_initial(recipes, pool, people, meal, compatible, accepts, pinned)
+            if nutrition_focus or all(map(has_complete_batch, refined)):
+                recipes = refined
+        nutrition = self.nutrition.calculate(recipes, people, meal)
         qualitative_nutrition = self.qualitative_nutrition.evaluate(
             recipes, {str(value) for value in profile.get("健康需求", [])}
         )
+        nutrition_ms = (time.perf_counter() - nutrition_started) * 1000
         validation = ConstraintValidator().validate(recipes, constraints)
         authentic = self.authenticity.validate(recipes)
         menu = [self._menu_item(x, profile, query, allergens, available, requested) for x in recipes]
@@ -244,7 +281,7 @@ class SingleMealRecommendationService:
                                )},
                 "timing": {"profile_load_ms": 0.0, "intent_parse_ms": 0.0, "constraint_compile_ms": constraint_ms,
                            "allergen_filter_ms": allergen_ms, **retrieval_timing, "rerank_ms": max(0.0, retrieval_ms-sum(retrieval_timing.values())),
-                           "optimizer_ms": 0.0, "nutrition_ms": 0.0, "llm_ttft_ms": None, "llm_total_ms": 0.0,
+                           "optimizer_ms": 0.0, "nutrition_ms": nutrition_ms, "llm_ttft_ms": None, "llm_total_ms": 0.0,
                            "total_ms": (time.perf_counter()-total_started)*1000}}
 
     @staticmethod
@@ -372,12 +409,12 @@ class SingleMealRecommendationService:
                              "safe_for_users": [str(profile.get("id"))], "excluded_constraints": []}}
 
 
-class GroupMealRecommendationService:
-    def __init__(self, repository: RecipeRepository) -> None:
-        self.repository, self.single = repository, SingleMealRecommendationService(repository)
+class HouseholdMenuRecommender:
+    def __init__(self, single: SingleMealRecommendationService) -> None:
+        self.repository, self.single = single.repository, single
 
     def recommend(self, users: list[dict[str, Any]], query: str, dish_count: int = 6) -> dict[str, Any]:
-        merged = {"id": "group", "过敏食材": sorted({x for user in users for x in user.get("过敏食材", [])}),
+        merged = {"id": "household", "过敏食材": sorted({x for user in users for x in (user.get("过敏食材") or user.get("allergies") or [])}),
                   "特殊人群": sorted({str(x) for user in users for x in user.get("特殊人群", []) if x}),
                   "口味偏好": "",
                   "健康需求": sorted({str(x) for user in users for x in user.get("健康需求", []) if x})}
@@ -387,74 +424,46 @@ class GroupMealRecommendationService:
             recipe = self.repository.get(item["recipe_id"])
             if recipe is not None:
                 recipes.append(recipe)
+        focused = dish_count <= 12 and plan_nutrition_for(query, meal_from_query(query))
+        seed = []
+        if focused:
+            shared_profile = {**merged, "_participant_profiles": users, "participant_count": len(users)}
+            target = self.single.recommend(shared_profile, query, dish_count=dish_count)
+            seed = [self.repository.get(item["recipe_id"]) for item in target["menu"]]
+            seen = {r.recipe_id for r in recipes}
+            recipes.extend(r for r in seed if r.recipe_id not in seen)
         matrix = CompatibilityMatrix().build(users, recipes)
         time_limit = next((int(x["target"]) for x in base["constraints"] if x["type"] == "TIME_LIMIT"), None)
-        started = time.perf_counter(); selected, optimization = BanquetOptimizer().optimize(recipes, users, matrix, dish_count, time_limit)
+        started = time.perf_counter(); selected, optimization = HouseholdMenuOptimizer().optimize(recipes, users, matrix, dish_count, time_limit)
         base["timing"]["optimizer_ms"] = (time.perf_counter()-started)*1000
         selected_ids = {recipe.recipe_id for recipe in selected}
-        balanced_pool = selected + [recipe for recipe in recipes if recipe.recipe_id not in selected_ids]
+        balanced_pool = [r for r in selected + [recipe for recipe in recipes if recipe.recipe_id not in selected_ids]
+                         if (not time_limit or r.estimated_cooking_time <= time_limit) and all(eligible(r, p) for p in users)]
         selected = self.single.qualitative_nutrition.select_balanced(balanced_pool, dish_count)
+        constraints = self.single.compiler.compile(merged, query)
+        if (focused and len(seed) == dish_count and all(r in balanced_pool for r in seed)
+                and len(self.single.qualitative_nutrition.assign_required_roles(seed))
+                    >= len(self.single.qualitative_nutrition.assign_required_roles(selected))
+                and sum(map(has_complete_batch, seed)) > sum(map(has_complete_batch, selected))
+                and ConstraintValidator().validate(seed, constraints)["passed"]):
+            selected = seed
         allergens = [str(x) for x in merged["过敏食材"]]
         requested = [str(x["target"]) for x in base["constraints"] if x["operator"] == "INCLUDE" and x["type"] == "INGREDIENT"]
         base["menu"] = [self.single._menu_item(x, merged, query, allergens, [], requested) for x in selected]
-        base["nutrition"] = self.single.nutrition.calculate(selected)
+        base["validation"] = {"hard_constraints_passed": bool(selected) and ConstraintValidator().validate(selected, constraints)["passed"],
+                              "allergen_passed": all(not item["allergen_violations"] for item in base["menu"]),
+                              "recipe_authenticity_passed": self.single.authenticity.validate(selected),
+                              "requested_ingredients_satisfied": all(any(self.single._has_ingredient(r, t) for r in selected) for t in requested),
+                              "taboo_ingredients_passed": all(eligible(r, p) for r in selected for p in users)}
+        base["nutrition"] = self.single.nutrition.calculate(selected, users, meal_from_query(query))
         base["nutrition_evaluation"] = NutritionEvaluator.evaluate(base["nutrition"])
         base["qualitative_nutrition"] = self.single.qualitative_nutrition.evaluate(
             selected, set(merged["健康需求"]),
         )
         base["compatibility_matrix"] = {uid: {rid: cell.__dict__ for rid, cell in row.items()} for uid, row in matrix.items()}
-        base["optimization"] = {**optimization,
+        from app.optimization import SharedIngredientOptimizer
+        base["optimization"] = {**optimization, "ingredient_overlap_score": SharedIngredientOptimizer.overlap_score(selected),
                                 "meal_structure": base["qualitative_nutrition"]}
         base["participants"] = [str(x["id"]) for x in users]
         base["explanation"] = EvidenceGroundedExplanation.render(base["menu"])
         return base
-
-    def recommend_for_count(self, participant_count: int, query: str, dish_count: int = 6,
-                            participant_labels: list[str] | None = None) -> dict[str, Any]:
-        """Plan a banquet from party size and natural-language requirements only.
-
-        Anonymous seats deliberately contain no imported health, allergy, taste, or demographic
-        profile. All constraints for this mode must come from ``query``.
-        """
-        labels = participant_labels or [f"guest-{index}" for index in range(1, participant_count + 1)]
-        if len(labels) != participant_count:
-            labels = [f"guest-{index}" for index in range(1, participant_count + 1)]
-        anonymous_guests = [
-            {"id": label, "过敏食材": [], "特殊人群": [], "口味偏好": "", "健康需求": []}
-            for label in labels
-        ]
-        result = self.recommend(anonymous_guests, query, dish_count)
-        result["participant_count"] = participant_count
-        result["planning_mode"] = "QUERY_ONLY"
-        return result
-
-
-class GroupConversationRecommendationAdapter:
-    """Expose anonymous banquet planning through the single-conversation contract.
-
-    The conversation engine still owns intent memory and minimal-change planning. This
-    adapter only supplies a sufficiently broad, group-optimised candidate pool and
-    deliberately never loads user profiles.
-    """
-
-    def __init__(self, group: GroupMealRecommendationService) -> None:
-        self.group = group
-        self.single = group.single
-        self.repository = group.repository
-        self.authenticity = self.single.authenticity
-
-    def recommend(self, profile: dict[str, Any], query: str, meal_type: str | None = None,
-                  dish_count: int = 6, previous_ids: list[str] | None = None) -> dict[str, Any]:
-        participant_count = max(1, min(30, int(profile.get("participant_count", 1))))
-        return self.group.recommend_for_count(participant_count, query, dish_count)
-
-    def _has_ingredient(self, recipe: Recipe, target: str) -> bool:
-        return self.single._has_ingredient(recipe, target)
-
-    def _is_recommendable(self, recipe: Recipe) -> bool:
-        return self.single._is_recommendable(recipe)
-
-    def _menu_item(self, recipe: Recipe, profile: dict[str, Any], query: str,
-                   allergens: list[str], available: list[str],
-                   requested: list[str] | None = None) -> dict[str, Any]:
-        return self.single._menu_item(recipe, profile, query, allergens, available, requested)

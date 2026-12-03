@@ -6,10 +6,11 @@ import pathlib
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any
+from functools import lru_cache
+from typing import Any, NamedTuple
 
 import httpx
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 
@@ -42,6 +43,72 @@ class LLMParseResult(BaseModel):
     clarification_question: str | None = None
     # Evaluation-only planning dimensions. Older product clients remain compatible.
     planning: dict[str, Any] = Field(default_factory=dict)
+
+
+BAILIAN_MODE_FILE = pathlib.Path(__file__).resolve().parents[2] / ".runtime" / "bailian-text-mode"
+OFFICIAL_MODE = "deepseek-official"
+TEXT_PRESETS = {
+    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash",
+    "qwen4-max": "qwen4-max",
+    OFFICIAL_MODE: "deepseek-flash",
+}
+
+
+class TextEndpoint(NamedTuple):
+    platform: str
+    base_url: str
+    key_env: str
+
+    @property
+    def api_key(self) -> str:
+        return os.getenv(self.key_env, "").strip()
+
+    def thinking_options(self, enabled: bool = False) -> dict[str, Any]:
+        if self.platform == "deepseek-official":
+            return {"thinking": {"type": "enabled" if enabled else "disabled"}}
+        return {"enable_thinking": enabled}
+
+
+def text_endpoint(mode: str | None = None) -> TextEndpoint:
+    load_local_env()
+    if (mode or bailian_text_mode()) == OFFICIAL_MODE:
+        return TextEndpoint(OFFICIAL_MODE, "https://api.deepseek.com", "DEEPSEEK_API_KEY")
+    url = os.getenv("QWEN_BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    return TextEndpoint("bailian", url.rstrip("/"), "DASHSCOPE_API_KEY")
+
+
+class BailianModels(NamedTuple):
+    primary: str
+    intent: str
+    reply: str
+    fallback: str
+
+
+@lru_cache(maxsize=1)
+def bailian_text_mode() -> str:
+    mode = os.getenv("BAILIAN_TEXT_MODE")
+    if not mode:
+        try:
+            mode = BAILIAN_MODE_FILE.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            mode = "demo"
+    if mode not in TEXT_PRESETS and mode not in {"test", "demo"}:
+        raise ValueError("Unknown text-model preset. Run scripts/switch_model.py to select a model.")
+    return mode
+
+
+def bailian_models(mode: str | None = None) -> BailianModels:
+    load_local_env()
+    mode = mode or bailian_text_mode()
+    if mode != "demo":
+        model = TEXT_PRESETS["deepseek-v4.1-flash" if mode == "test" else mode]
+        backup = TEXT_PRESETS["deepseek-v4.1-flash-1017"] if model == "deepseek-v4.1-flash" else ""
+        return BailianModels(model, model, model, backup)
+    primary = os.getenv("QWEN_MODEL") or "qwen3.8-max-0902"
+    return BailianModels(primary, os.getenv("QWEN_INTENT_MODEL") or primary,
+                         os.getenv("QWEN_REPLY_MODEL") or primary,
+                         os.getenv("QWEN_FALLBACK_MODEL", "qwen3.8-flash").strip())
 
 
 class LLMProvider(ABC):
@@ -100,19 +167,20 @@ class OpenAICompatibleProvider(LLMProvider):
         return content, {"llm_ttft_ms": None, "llm_total_ms": elapsed}
 
 
-class QwenProvider(OpenAICompatibleProvider):
-    def __init__(self) -> None:
-        load_local_env()
-        self.base_url = os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.api_key = os.getenv("DASHSCOPE_API_KEY", "")
-        self.model = os.getenv("QWEN_MODEL", "qwen3.8-27b")
-        self.intent_model = os.getenv("QWEN_INTENT_MODEL", self.model)
-        self.reply_model = os.getenv("QWEN_REPLY_MODEL", self.model)
-        self.fallback_model = os.getenv("QWEN_FALLBACK_MODEL", "qwen3.8-flash").strip()
+class BailianProvider(OpenAICompatibleProvider):
+    mode: str
+
+    def __init__(self, mode: str | None = None) -> None:
+        self.mode = mode or self.mode
+        models = bailian_models(self.mode)
+        self.endpoint = text_endpoint(self.mode)
+        self.base_url = self.endpoint.base_url
+        self.api_key = self.endpoint.api_key
+        self.model, self.intent_model, self.reply_model, self.fallback_model = models
         self.failover_cooldown = max(0, int(os.getenv("QWEN_FAILOVER_COOLDOWN_SECONDS", "600")))
         self._model_cooldowns: dict[str, float] = {}
         self._model_lock = threading.Lock()
-        self.enable_thinking = os.getenv("QWEN_ENABLE_THINKING", "false").strip().lower() in {
+        self.enable_thinking = self.mode == "demo" and os.getenv("QWEN_ENABLE_THINKING", "false").strip().lower() in {
             "1", "true", "yes", "on",
         }
         self.http = httpx.Client(base_url=self.base_url,
@@ -129,7 +197,7 @@ class QwenProvider(OpenAICompatibleProvider):
                            "messages": [{"role": "system", "content": _SEMANTIC_SYSTEM_PROMPT + (
                                _EVALUATION_SYSTEM_PROMPT if context.get("evaluation_contract") else "")},
                                         {"role": "user", "content": prompt}],
-                           "temperature": 0, "enable_thinking": self.enable_thinking,
+                           "temperature": 0, **self.endpoint.thinking_options(self.enable_thinking),
                            "max_tokens": 800 if context.get("evaluation_contract") else 450,
                            "response_format": {"type": "json_object"}}
         return self._request_with_failover(request_payload, "structured", bool(context.get("evaluation_contract")))
@@ -138,7 +206,7 @@ class QwenProvider(OpenAICompatibleProvider):
         payload = {"model": self.reply_model,
                            "messages": [{"role": "system", "content": _REPLY_SYSTEM_PROMPT},
                                         {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
-                           "temperature": .2, "enable_thinking": self.enable_thinking,
+                           "temperature": .2, **self.endpoint.thinking_options(self.enable_thinking),
                            "max_tokens": 220}
         return self._request_with_failover(payload, "reply", False)
 
@@ -146,6 +214,7 @@ class QwenProvider(OpenAICompatibleProvider):
         """Bounded, real-model failover, shared by semantic parsing and replies."""
         started = time.perf_counter()
         preferred = payload["model"]
+        quota_only = preferred == "deepseek-v4.1-flash" and self.fallback_model == "deepseek-v4.1-flash-1017"
         models = [preferred]
         if self.fallback_model and self.fallback_model != preferred:
             with self._model_lock:
@@ -168,6 +237,8 @@ class QwenProvider(OpenAICompatibleProvider):
                     if stream:
                         parts = []
                         with self.http.stream("POST", "/chat/completions", content=body) as response:
+                            if response.is_error:
+                                response.read()
                             response.raise_for_status()
                             for line in response.iter_lines():
                                 if not line.startswith("data: ") or line == "data: [DONE]":
@@ -190,7 +261,7 @@ class QwenProvider(OpenAICompatibleProvider):
                         value = LLMParseResult.model_validate(_normalize_llm_payload(_extract_json_object(content)))
                     else:
                         if not content:
-                            raise ValueError("Qwen reply was empty")
+                            raise ValueError("Model reply was empty")
                         value = content
                     return value, {"llm_ttft_ms": ttft, "llm_total_ms": (time.perf_counter() - started) * 1000,
                                    "llm_model": model, "llm_failover": model != preferred,
@@ -198,13 +269,18 @@ class QwenProvider(OpenAICompatibleProvider):
                 except (httpx.HTTPError, TimeoutError, ValidationError, json.JSONDecodeError,
                         KeyError, TypeError, ValueError, AttributeError) as exc:
                     last_error = model_error = exc
-                    unavailable = self._model_unavailable(exc)
+                    unavailable = quota_exhausted(exc) if quota_only else self._model_unavailable(exc)
+                    if quota_only and model == preferred and not unavailable:
+                        if not attempt and _qwen_error_is_retryable(exc):
+                            time.sleep(.15)
+                            continue
+                        raise RuntimeError(_bailian_failure_message(stage, exc, preferred)) from exc
                     if unavailable and model == preferred and self.fallback_model != preferred:
                         # Model quota/unavailability: do not hit an exhausted model
                         # on every later turn. No credentials or response bodies logged.
                         with self._model_lock:
                             self._model_cooldowns[preferred] = time.monotonic() + self.failover_cooldown
-                    if attempt or not _qwen_error_is_retryable(exc) or unavailable and len(models) > 1:
+                    if attempt or not _qwen_error_is_retryable(exc) or unavailable:
                         break
                     # Format errors get one repair attempt; transport/quota errors
                     # switch directly when a second real model is configured.
@@ -213,22 +289,30 @@ class QwenProvider(OpenAICompatibleProvider):
                         break
                     time.sleep(.15)
         assert last_error is not None
-        raise RuntimeError(_qwen_failure_message(stage, last_error)) from last_error
+        raise RuntimeError(_bailian_failure_message(stage, last_error, preferred)) from last_error
 
     @staticmethod
     def _model_unavailable(exc):
         if not isinstance(exc, httpx.HTTPStatusError):
             return False
-        if exc.response.status_code in {403, 404, 429}:
-            return True
-        # Some DashScope quota errors use HTTP400, not429. Inspect only the
-        # machine error code; never propagate the response body or secret text.
-        try:
-            error = exc.response.json().get("error", {})
-            code = str(error.get("code", "")) if isinstance(error, dict) else ""
-        except (ValueError, AttributeError):
-            return False
-        return any(token in code.casefold() for token in ("quota", "freetier", "insufficientbalance"))
+        return exc.response.status_code in {403, 404, 429} or quota_exhausted(exc)
+
+
+def quota_exhausted(exc):
+    if not isinstance(exc, (httpx.HTTPStatusError, APIStatusError)):
+        return False
+    try:
+        body = exc.response.json()
+        error = body.get("error", body)
+        code = str(error.get("code", "")).casefold()
+        message = str(error.get("message", "")).casefold()
+    except (ValueError, AttributeError):
+        return False
+    if any(term in code for term in ("allocationquota", "insufficient_quota", "insufficientquota",
+                                     "freetier", "insufficientbalance", "arrearage")) or code == "quota":
+        return True
+    return any(term in message for term in ("free quota exhausted", "exhausted your free tier",
+                                            "free tier quota", "免费额度已用完", "免费额度已耗尽"))
 
 
 class LocalRuleFallbackProvider(LLMProvider):
@@ -244,7 +328,9 @@ intent 必须优先使用：INITIAL_PLAN、ADD_CONSTRAINT、UPDATE_CONSTRAINT、
 constraints 每项使用 {\"type\":\"INGREDIENT|TASTE|COOKING_METHOD|MAX_DISH_TIME|MAX_TOTAL_TIME|MEAL_TYPE|HEALTH_GOAL|DISH_COUNT|DISH_GROUP_COUNT|PEOPLE_COUNT|SWEETNESS|AVAILABLE_INGREDIENTS|INGREDIENT_POLICY|CHOICE_GROUP|MENU_BLUEPRINT|PARTICIPANT_CONSTRAINT\",\"operator\":\"INCLUDE|EXCLUDE|LTE|SET|REMOVE|ONLY|PREFER|ANY_OF|ALL_OF\",\"value\":...}。
 不要油炸使用 COOKING_METHOD EXCLUDE 炸，烹饪方式不是口味；不辣使用 TASTE EXCLUDE 辣。
 preferences 每项使用 {\"type\":\"STYLE|DISH_TYPE|AVAILABLE_INGREDIENT\",\"value\":...}。
-STYLE 只能使用 LOW_COMPLEXITY、HOME_STYLE、LIGHT、LIGHT_FRESH、SUMMER_FRIENDLY、WARM_STOMACH、MILD_SIDE_DISH、PRESENTABLE、HOT_SERVING、FAT_LOSS、BALANCED、SOFT_TEXTURE、BLOOD_QI_SUPPORT、PACKABLE、SHARED_INGREDIENTS、SMALL_PORTION。
+STYLE 只能使用 LOW_COMPLEXITY、HOME_STYLE、LIGHT、LIGHT_FRESH、SUMMER_FRIENDLY、WARM_STOMACH、MILD_SIDE_DISH、PRESENTABLE、HOSTING、WESTERN_STYLE、CHINESE_STYLE、NO_WESTERN、NO_CHINESE、HOT_SERVING、FAT_LOSS、BALANCED、SOFT_TEXTURE、BLOOD_QI_SUPPORT、PACKABLE、SHARED_INGREDIENTS、SMALL_PORTION。
+居家仪式感用 PRESENTABLE。只有明确招待来客才加 HOSTING，明确指定中餐或西餐才加 CHINESE_STYLE 或 WESTERN_STYLE。明确排除西式或中式时可用 NO_WESTERN 或 NO_CHINESE。“在家吃”描述地点，自身不要求家常菜。
+只记录用户表达的偏好，分别判断上桌温度、口感、口味和健康目标。“热乎、热腾腾”只指定 HOT_SERVING；“好嚼、软烂”指定 SOFT_TEXTURE；“清淡”不自动附加减脂目标。餐次本身也不产生健康需求。
 DISH_TYPE 只能使用 SOUP、NOODLE、SIDE_DISH、STAPLE、PROTEIN、VEGETABLE。餐次只能使用 早餐、午餐、晚餐、夜宵；甜度“别太甜”统一为 LOW_OR_MODERATE。
 “半小时搞定整顿饭、十分钟弄好、从备菜到上桌”使用 MAX_TOTAL_TIME；只有明确说“每道菜”才使用 MAX_DISH_TIME。
 “只有/只剩/只能用这些食材”使用 AVAILABLE_INGREDIENTS + operator ONLY；“鱼或鸡翅/任选一个”使用 CHOICE_GROUP，value 为 {\"operator\":\"ANY_OF\",\"values\":[...]}，不得拆成两个必须食材。
@@ -264,7 +350,8 @@ _EVALUATION_SYSTEM_PROMPT = """
 本轮明确指定早餐/午餐/晚餐/夜宵时，新计划 planning.meals 必須返回该餐次数组；
 一天三餐 planning={days:1,meals:[早餐,午餐,晚餐]}；三日或七日同理。
 已有多餐计划仅修改某餐，返回 target_meals，不覆盖整个 meals。
-未明确要求多套方案时 alternatives 不返回。人数须按原话提取，不得猜测；人数不清楚先追问。
+未明确要求多套方案时 alternatives 不返回。未指定人数沿用当前方案，首次默认按档案本人，省略 people_count，不追问。
+分别提到具体用餐人时按已知成员规划；明确请客但人数未定、或人数和已知成员矛盾时才追问人数。
 普通单人请求未说明餐次时默认晚餐，不需要为可用时长、库存或可选口味追问；沿用健康档案偏好即可。
 初次“吃什么/吃啥比较好”是 INITIAL_PLAN；QUERY_PLAN 只用于查看已有菜单。
 偏好 STYLE 必须放 preferences，不放 constraints。补气血只作为食材多样性偏好，
@@ -296,8 +383,8 @@ def _semantic_prompt(message: str, context: dict[str, Any]) -> str:
             "取消某需求用 operator REMOVE；同类数量用 DISH_GROUP_COUNT，"
             "类别排除可用 INGREDIENT(值如包子、海鲜)、整套否定用 REPLAN_ALL。"
             "多人不同忌口采用所有人安全的共享菜单，辣度差异用 PARTICIPANT_CONSTRAINT。"
-            "时长缺少可信源字段，时间仅用 MAX_TOTAL_TIME 表达偏好，不保证完成时长。"
-            "无法确定的菜品代词、人数、矛盾要求必须 clarification_needed=true 并提一个问题。"
+            "整餐限时用 MAX_TOTAL_TIME，每道菜限时才用 MAX_DISH_TIME，按估算值校验。"
+            "首次省略人数按本人、省略餐次按晚餐，后续沿用已有维度。仅对未定的宴请规模、无法确定的菜品代词、矛盾要求追问。"
         )
     return json.dumps(value, ensure_ascii=False)
 
@@ -445,15 +532,23 @@ def _qwen_error_is_retryable(exc: Exception) -> bool:
                             ValueError, AttributeError))
 
 
-def _qwen_failure_message(stage: str, exc: Exception) -> str:
+def _bailian_failure_message(stage: str, exc: Exception, model: str) -> str:
     label = "structured request" if stage == "structured" else "reply request"
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"Qwen {label} failed (HTTP {exc.response.status_code})"
+        return f"{model} {label} failed (HTTP {exc.response.status_code})"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-        return f"Qwen {label} timed out"
+        return f"{model} {label} timed out"
     if isinstance(exc, (ValidationError, json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError)):
-        return f"Qwen {label} returned an invalid response"
-    return f"Qwen {label} failed due to a network error"
+        return f"{model} {label} returned an invalid response"
+    return f"{model} {label} failed due to a network error"
+
+
+class QwenProvider(BailianProvider):
+    mode = "demo"
+
+
+class DeepSeekProvider(BailianProvider):
+    mode = "test"
 
 
 def provider_from_env() -> LLMProvider:
@@ -462,5 +557,9 @@ def provider_from_env() -> LLMProvider:
     if provider == "openai_compatible":
         return OpenAICompatibleProvider(os.getenv("LLM_BASE_URL", "http://localhost:8001/v1"),
                                         os.getenv("LLM_API_KEY", "dummy"), os.getenv("LLM_MODEL", "local-model"))
-    if provider == "qwen" and os.getenv("DASHSCOPE_API_KEY"): return QwenProvider()
+    if provider == "qwen" and text_endpoint().api_key:
+        mode = bailian_text_mode()
+        if mode in {"demo", "qwen4-max"}:
+            return QwenProvider(mode)
+        return DeepSeekProvider(mode)
     return LocalRuleFallbackProvider()

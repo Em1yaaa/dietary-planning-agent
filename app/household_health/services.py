@@ -13,7 +13,7 @@ import httpx
 
 from app.core import Recipe, RecipeRepository
 from app.recommendation import (
-    GroupMealRecommendationService,
+    HouseholdMenuRecommender,
     SingleMealRecommendationService,
     scenario_exclusions,
 )
@@ -394,6 +394,7 @@ class HouseholdMealPlanner:
             "口味偏好": "家常",
             "_planning_mode": "HOUSEHOLD_SHARED_MEAL",
             "participant_count": len(members),
+            "_participant_profiles": members,
         }
         if scenario:
             profile["膳食场景"] = scenario.get("name", "")
@@ -426,21 +427,25 @@ class HouseholdMealPlanner:
             "household_constraints": aggregate,
             "scenario": scenario,
             "scenario_filter": recommendation.get("scenario_filter"),
-            "numeric_nutrition": None,
-            "nutrition_mode": "QUALITATIVE",
+            "numeric_nutrition": recommendation["nutrition"],
+            "nutrition_mode": recommendation["nutrition"]["mode"],
             "explanation": "优先生成一桌共享菜，再按成员健康目标补充个体化食用与搭配说明。",
             "evidence": matched_rules,
             "medical_notice": MEDICAL_NOTICE,
         }
 
 
-class HouseholdConversationRecommendationAdapter:
-    """Expose household-aware group planning through Conversation V2's contract."""
+def household_conversation_key(household_id: str, conversation_id: str) -> str:
+    return f"{household_id}/{conversation_id}"
 
-    def __init__(self, group: GroupMealRecommendationService) -> None:
-        self.group = group
-        self.single = group.single
-        self.repository = group.repository
+
+class HouseholdConversationRecommendationAdapter:
+    """Connect family member profiles to the conversation planner."""
+
+    def __init__(self, menu: HouseholdMenuRecommender) -> None:
+        self.menu = menu
+        self.single = menu.single
+        self.repository = menu.repository
         self.authenticity = self.single.authenticity
 
     def recommend(self, profile: dict[str, Any], query: str, meal_type: str | None = None,
@@ -451,7 +456,7 @@ class HouseholdConversationRecommendationAdapter:
             participants = [{"id": "family", "过敏食材": profile.get("过敏食材", []),
                              "特殊人群": profile.get("特殊人群", []),
                              "健康需求": profile.get("健康需求", []), "口味偏好": ""}]
-        return self.group.recommend(participants, query, dish_count)
+        return self.menu.recommend(participants, query, dish_count)
 
     def _has_ingredient(self, recipe: Recipe, target: str) -> bool:
         return self.single._has_ingredient(recipe, target)

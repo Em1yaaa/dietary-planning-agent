@@ -146,7 +146,17 @@ class ConversationState:
         if not self.menu_history:
             return None
         previous=self.menu_history.pop()
+        taste_change = (previous.get("delta") or {}).get("taste_change")
+        if taste_change:
+            self.active_constraints = [r for r in self.active_constraints if r["constraint_id"] not in taste_change["added"]]
+            restored = [dict(r, active=True) for r in taste_change["removed"] if r["target"] not in self.excluded_tastes]
+            restored_ids = {r["constraint_id"] for r in restored}
+            self.inactive_constraints = [r for r in self.inactive_constraints if r["constraint_id"] not in restored_ids]
+            self.active_constraints.extend(restored)
+            self.desired_tastes.difference_update(taste_change["axes"])
+            self.desired_tastes.update(set(taste_change["previous"]) - self.excluded_tastes)
         self.current_menu=list(previous["menu"])
+        self.display_order = list(self.current_menu)
         self.menu_version=int(previous["version"])
         return self.current_menu
 

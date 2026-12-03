@@ -33,6 +33,13 @@ def test_backend_enforces_user_and_admin_roles() -> None:
     assert client.get("/api/v1/admin/dashboard", headers=user_headers).status_code == 403
     assert client.get("/api/v1/admin/dashboard", headers=admin_headers).status_code == 200
     assert client.get("/api/v1/users/2", headers=user_headers).status_code == 403
+    assert len(client.get("/api/v1/users", headers=user_headers).json()) == 1
+    assert client.get("/api/v1/users/1", headers=user_headers).status_code == 200
+    for path in ("/api/v1/users", "/api/v1/users/1"):
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=admin_headers).status_code == 403
+    assert client.post("/v1/recommendations/single", headers=admin_headers,
+                       json={"user_id": "1", "query": "晚餐"}).status_code == 403
     assert client.post(
         "/v1/recommendations/single",
         headers=user_headers,
@@ -48,6 +55,55 @@ def test_fridge_items_are_scoped_to_the_authenticated_account(tmp_path: Path) ->
     assert store.list_fridge("user-2") == []
     assert store.update_fridge_item("user-2", first["id"], {"quantity": 8}) is None
     assert not store.delete_fridge_item("user-2", first["id"])
+
+
+def test_user01_pantry_is_initialized_once_and_respects_existing_inventory(tmp_path: Path) -> None:
+    for existing in (False, True):
+        store = ProductStore(tmp_path / f"pantry-{existing}.db")
+        store.seed_accounts(["1", "2"])
+        if existing:
+            store.add_fridge_item("user-1", {"ingredient_name": "山药"})
+        store.seed_user01_pantry()
+        stock = store.list_fridge("user-1")
+        assert len(stock) == (1 if existing else 12)
+        assert not store.list_fridge("user-2")
+        for item in stock:
+            assert store.delete_fridge_item("user-1", item["id"])
+        store.seed_user01_pantry()
+        assert not store.list_fridge("user-1")
+
+
+def test_public_fixture_and_owner_have_separate_planning_contexts(tmp_path, monkeypatch) -> None:
+    from app import api as api_module
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    monkeypatch.setenv("USER_INITIAL_PASSWORD", "family-context-test")
+    monkeypatch.setenv("CHAIN_ENGINE", "legacy")
+    store = ProductStore(tmp_path / "context.db")
+    store.seed_accounts(["1"])
+    monkeypatch.setattr(api_module, "product_store", store)
+    store.save_profile_override("1", {"口味偏好": "家庭自定义口味"}, "user-1")
+    store.add_fridge_item("user-1", {"ingredient_name": "家庭自选食材"})
+    contexts = []
+
+    def record_turn(scope, profile, message, *args, **kwargs):
+        contexts.append((scope, profile, message))
+        return {"conversation_id": scope, "state_before": {"conversation_id": scope}, "current_menu": []}
+
+    monkeypatch.setattr(api_module.conversation_service, "turn", record_turn)
+    url = "/v1/conversations/shared-key/turns"
+    payload = {"user_id": "1", "query": "使用冰箱里的食材"}
+    session = store.authenticate("user01", "family-context-test")
+    assert session
+    signed_in = {"Authorization": f"Bearer {session['access_token']}"}
+    private = client.post(url, headers=signed_in, json=payload)
+    public = client.post(url, json=payload)
+    assert private.status_code == public.status_code == 200
+    assert private.json()["state_before"]["conversation_id"] == public.json()["conversation_id"] == "shared-key"
+    assert contexts[0][0] != contexts[1][0]
+    assert contexts[0][1]["口味偏好"] == "家庭自定义口味" and "家庭自选食材" in contexts[0][2]
+    assert contexts[1][1].get("口味偏好") != "家庭自定义口味" and "家庭自选食材" not in contexts[1][2]
+    assert [entry["turn_count"] for entry in store.list_conversation_history("user-1")] == [1]
 
 
 def test_shopping_custom_item_stays_in_owners_list(tmp_path: Path) -> None:
@@ -82,7 +138,18 @@ def test_three_day_plan_is_cross_meal_balanced_and_non_repeating(tmp_path: Path)
     assert payload["strategy"]["batched_candidate_pools"] == 3
     assert payload["strategy"]["duplicate_recipe_count"] == 0
     assert all(meal["nutrition"]["balanced"] for meal in payload["meals"])
-    assert all(meal["nutrition"]["numeric_nutrition"] is None for meal in payload["meals"])
+    for meal in payload["meals"]:
+        intake = meal["nutrition"]["intake_plan"]
+        assert [dish["recipe_id"] for dish in intake["dishes"]] == meal["recipe_ids"]
+        expected = intake["participants"][0]["known_intake"] if intake["quantitative_available"] else None
+        assert meal["nutrition"]["numeric_nutrition"] == expected
+    for meal in payload["meals"]:
+        assert all(any(label.startswith("均衡搭配") for label in dish["matched_requirements"]) for dish in meal["menu"])
+    # Older saved plans have the same snapshots but predate the per-dish labels.
+    first_dish = payload["meals"][0]["menu"][0]
+    expected = first_dish.pop("matched_requirements")
+    planner.annotate_meals(payload["meals"], "家常清淡，营养均衡")
+    assert first_dish["matched_requirements"] == expected
 
 
 def test_saved_plan_meals_are_always_returned_breakfast_lunch_dinner(tmp_path: Path) -> None:

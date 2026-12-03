@@ -7,11 +7,18 @@ from pydantic import BaseModel, Field
 from app.conversation import ConversationState
 from app.conversation.dish_groups import recipe_matches_dish_group
 from app.conversation.models import ConstraintKind, ConstraintRecord, constraint_int_value
-from app.conversation.nutrition import QualitativeNutritionEvaluator
+from app.conversation.nutrition import QualitativeNutritionEvaluator, is_primary_staple
 from app.conversation.ontology import FoodCategoryOntology, count_target_matches
+from app.conversation.style_evidence import STYLE_LABELS, dish_style_evidence, simple_preparation, temperature
+from app.conversation.taste import FLAVOURS, evidence as taste_evidence, matches as matches_taste
 from app.core import AllergenValidator, Recipe
+from app.health import partially_cooked_egg, requires_cooked_eggs
 from app.optimization import SharedIngredientOptimizer
 from app.recommendation import RecommendationEligibilityPolicy, SingleMealRecommendationService
+
+
+def parallel_cooking_minutes(menu: list[Recipe]) -> int:
+    return max((r.estimated_cooking_time for r in menu), default=0) + 3 * max(0, len(menu) - 1)
 
 
 class ConstraintViolation(BaseModel):
@@ -50,20 +57,26 @@ class SweetnessConstraintEvaluator:
 
 class SpicyConstraintEvaluator:
     spicy_labels: ClassVar[set[str]] = {"辣", "麻辣", "香辣", "酸辣", "中辣", "重辣"}
-    spicy_ingredients: ClassVar[tuple[str, ...]] = ("辣椒", "干辣椒", "朝天椒", "小米椒", "泡椒", "剁椒", "辣椒油", "辣椒酱", "辣椒粉", "七星椒", "二荆条")
+    spicy_ingredients: ClassVar[tuple[str, ...]] = ("辣椒", "干辣椒", "朝天椒", "小米椒", "小米辣", "干红椒", "泡椒", "剁椒", "辣椒油", "辣椒酱", "辣椒粉", "七星椒", "二荆条", "线椒", "杭椒", "郫县豆瓣", "老干妈", "红油")
     non_spicy_peppers: ClassVar[tuple[str, ...]] = ("彩椒", "甜椒", "青甜椒")
 
     def evaluate(self, recipe: Recipe) -> tuple[bool, dict[str, Any]]:
         labels = set(recipe.taste_tags) | {x for values in recipe.tags.values() for x in values}
         label_hits = sorted(labels & self.spicy_labels)
-        raw = recipe.ingredients_raw
-        spicy_raw = raw
+        spicy_raw = recipe.ingredients_raw
         for non_spicy in self.non_spicy_peppers:
             spicy_raw = spicy_raw.replace(non_spicy, "")
         ingredient_hits = sorted({term for term in self.spicy_ingredients if term in spicy_raw})
-        spicy = bool(label_hits or ingredient_hits)
-        return not spicy, {"spicy": spicy, "spicy_labels": label_hits, "spicy_ingredients": ingredient_hits,
+        named_spicy = any(term in recipe.name for term in ("辣", "泡椒", "剁椒", "红油")) and "不辣" not in recipe.name
+        step_hits = [term for term in self.spicy_ingredients if term in (recipe.steps_raw or "")] if not ingredient_hits else []
+        confirmed = matches_taste(recipe, "辣")
+        spicy = bool(label_hits or ingredient_hits or named_spicy or step_hits or confirmed)
+        return not spicy, {"spicy": spicy, "confirmed_spicy": confirmed, "spicy_steps": step_hits,
+                           "spicy_labels": label_hits, "spicy_ingredients": ingredient_hits,
                            "source": "RECIPE_DATA"}
+
+    def spicy_option(self, recipe: Recipe) -> bool:
+        return self.evaluate(recipe)[1]["confirmed_spicy"]
 
 
 class TimeConstraintEvaluator:
@@ -83,32 +96,142 @@ class CurrentMenuValidator:
         self.spicy = SpicyConstraintEvaluator()
         self.time = TimeConstraintEvaluator()
 
+    def validate_members(self, menu: list[Recipe], state: ConversationState) -> dict[str, Any]:
+        split_tastes = {"MEMBER_SPICY", "MEMBER_NO_SPICY"} <= state.member_constraints
+        options = [(recipe, *self.spicy.evaluate(recipe)) for recipe in menu]
+        spicy = [r.name for r, _, evidence in options if evidence["confirmed_spicy"]]
+        mild = [r.name for r, is_mild, _ in options if is_mild and (not split_tastes or not is_primary_staple(r))]
+        checks = {
+            "spicy_option": "MEMBER_SPICY" not in state.member_constraints or bool(spicy),
+            "non_spicy_option": "MEMBER_NO_SPICY" not in state.member_constraints or bool(mild),
+        }
+        if any(context.get("exclude_tastes") for context in state.participant_contexts):
+            checks["restricted_member_option"] = bool(mild)
+        if any("SOFT_TEXTURE" in context.get("styles", []) for context in state.participant_contexts):
+            checks["soft_option"] = any(self.supports_style(recipe, "SOFT_TEXTURE") for recipe in menu)
+        return {"passed": all(checks.values()), "checks": checks, "spicy_dishes": spicy,
+                "non_spicy_dishes": mild, "split_tastes": split_tastes}
+
+    def matches_choice_ingredient(self, recipe: Recipe, target: str) -> bool:
+        if target == "鱼":
+            excluded = ("鱼露", "鱼豉油", "鱼酱", "鱼腥草", "鱼香", "鲍鱼", "鱿鱼", "墨鱼", "鱼丸", "鱼豆腐",
+                        "鱼糕", "鱼糜", "鱼板", "鱼籽", "鱼皮饺", "鱼鼓油", "鱼豉汁", "章鱼")
+            return any("鱼" in name and not any(term in name for term in excluded)
+                       and ("鱼" in recipe.name or i < 2)
+                       for i, name in enumerate(item.canonical_name or item.raw_name for item in recipe.ingredients))
+        if target == "鸡翅":
+            return any(any(term in name for term in ("鸡翅", "翅中", "翅根", "翅尖"))
+                       for name in SharedIngredientOptimizer.core_ingredients(recipe))
+        return self.recommender._has_ingredient(recipe, target)
+
+    def matched_requirements(self, recipe: Recipe, state: ConversationState,
+                             validation: dict[str, Any]) -> list[str]:
+        """Explain the served dish using the active request and the final menu's evidence."""
+        labels = []
+        members = validation["member_constraints"]
+        if (("MEMBER_SPICY" in state.member_constraints and recipe.name in members["spicy_dishes"])
+                or ("辣" in state.desired_tastes and matches_taste(recipe, "辣"))):
+            labels.append("辣味选择")
+        wants_mild = ("MEMBER_NO_SPICY" in state.member_constraints or "辣" in state.excluded_tastes
+                      or any("辣" in (p.get("exclude_tastes") or []) for p in state.participant_contexts))
+        if wants_mild and recipe.name in members["non_spicy_dishes"]:
+            labels.append("不辣选择")
+
+        ingredients = set(state.desired_ingredients)
+        for group in validation["choice_groups"]:
+            if recipe.name in group["matching_dishes"]:
+                ingredients.update(group["matches"])
+        for target in sorted(ingredients):
+            if self.matches_choice_ingredient(recipe, target):
+                labels.append(f"选用{target}")
+        if validation["ingredient_reuse_required"]:
+            shared = [name for name, dishes in validation["ingredient_reuse"]["shared_dishes"].items()
+                      if recipe.name in dishes]
+            if shared:
+                labels.append("共用" + "、".join(shared))
+        available = [name for name in state.available_ingredients if self.matches_choice_ingredient(recipe, name)]
+        if available:
+            labels.append("用到现有" + "、".join(available))
+
+        for style, evidence in validation["style_evidence"].get(recipe.recipe_id, {}).items():
+            label = STYLE_LABELS[style]
+            labels.append(f"{label} · {evidence}" if style == "WARM_STOMACH" else label)
+        if state.meal_type == "夜宵" and "HOT_SERVING" in state.style_preferences and "WARM_STOMACH" not in state.style_preferences:
+            form = self.style_evidence(recipe, "WARM_STOMACH")
+            if form:
+                labels.append(form)
+        labels.extend(f"{taste}口味" for taste in sorted(state.desired_tastes - {"辣"}) if matches_taste(recipe, taste))
+        labels.extend(f"{goal}偏好" for goal in sorted(state.health_goals & set(recipe.health_tags)))
+        if state.sweetness_level and self.sweetness.evaluate(recipe)[0]:
+            labels.append("不过甜")
+        if "LOW_COMPLEXITY" in state.style_preferences and simple_preparation(recipe):
+            labels.append("简单快手")
+        if state.max_dish_time_minutes and recipe.estimated_cooking_time <= state.max_dish_time_minutes:
+            labels.append(f"单菜 {state.max_dish_time_minutes} 分钟内")
+        avoided = [name for name in sorted(state.excluded_ingredients) if not self.recommender._has_ingredient(recipe, name)]
+        if avoided:
+            labels.append("避开" + "、".join(avoided))
+        labels.extend(f"避开{self.ontology.label(category)}" for category in sorted(state.excluded_categories)
+                      if not self.ontology.matches(recipe, category))
+        requested_types = state.desired_dish_types | set(state.menu_blueprint)
+        for key, label, predicate in (
+            ("SOUP", "配汤", RecommendationEligibilityPolicy.is_soup),
+            ("NOODLE", "面食", RecommendationEligibilityPolicy.is_noodle),
+            ("STAPLE", "主食搭配", is_primary_staple),
+        ):
+            if key in requested_types and predicate(recipe):
+                labels.append(label)
+        roles = validation["nutrition_structure"]["role_assignment"]
+        if "BALANCED" in state.style_preferences:
+            labels.extend(f"均衡搭配 · {QualitativeNutritionEvaluator.category_labels[role]}"
+                          for role, recipe_id in roles.items() if recipe_id == recipe.recipe_id)
+        if ("SIDE_DISH" in requested_types and RecommendationEligibilityPolicy.is_side_dish(recipe)
+                and self.spicy.evaluate(recipe)[0] and self.supports_style(recipe, "LIGHT")):
+            labels.append("清淡小菜")
+        if state.meal_type and self.fits_meal(recipe, state.meal_type):
+            labels.append(f"适合{state.meal_type}")
+        return list(dict.fromkeys(labels))
+
     def validate(self, menu: list[Recipe], profile: dict[str, Any], state: ConversationState) -> MenuValidationResult:
         allergens = [str(x) for x in profile.get("过敏食材", [])]
         low_sodium = "高血压" in profile.get("特殊人群", []) or "降压" in profile.get("健康需求", [])
-        results = [self._validate_recipe(recipe, allergens, state, low_sodium) for recipe in menu]
+        cooked_eggs = any(requires_cooked_eggs(p) for p in
+                          [profile, *(profile.get("_participant_profiles") or []), *state.participant_contexts])
+        results = [self._validate_recipe(recipe, allergens, state, low_sodium, cooked_eggs) for recipe in menu]
         invalid = [x.recipe_id for x in results if not x.passed]
         return MenuValidationResult(passed=not invalid, dish_results=results, invalid_recipe_ids=invalid)
 
     def supports_style(self, recipe: Recipe, style: str) -> bool:
-        evidence_terms = {
-            "HOME_STYLE": ("家常", "家常菜"),
-            "LIGHT_FRESH": ("清淡", "清爽", "凉拌", "白灼", "清蒸"),
-            "LIGHT": ("清淡", "清爽", "白灼", "清蒸", "蒸", "炖"),
-            "BLOOD_QI_SUPPORT": ("红枣", "红豆", "牛肉", "瘦肉", "猪肝", "菠菜", "木耳", "当归", "枸杞"),
-            "FAT_LOSS": ("减脂", "清蒸", "白灼", "鸡胸", "蔬菜", "低脂"),
-            "WARM_STOMACH": ("粥", "汤", "羹", "炖", "养胃"),
-            "HOT_SERVING": ("蒸", "煮", "炖", "焖", "煲", "热"),
-            "PRESENTABLE": ("宴请", "家宴", "节日", "宴客", "聚会"),
-            "SOFT_TEXTURE": ("蒸", "炖", "煮", "粥", "羹", "软", "烂"),
-        }
-        terms = evidence_terms.get(style)
-        return True if terms is None else any(term in recipe.document for term in terms)
+        return bool(self.style_evidence(recipe, style))
+
+    def style_evidence(self, recipe: Recipe, style: str) -> str:
+        mild = (style not in {"LIGHT", "LIGHT_FRESH", "SUMMER_FRIENDLY", "WARM_STOMACH", "FAT_LOSS"}
+                or self.spicy.evaluate(recipe)[0])
+        return dish_style_evidence(recipe, style, mild=mild)
+
+    def fits_meal(self, recipe: Recipe, meal: str) -> bool:
+        if meal in recipe.meal_tags:
+            return True
+        # The source has no late-night tag. Use the finished dish to identify options
+        # across meal labels, while retaining the normal ingredient/allergy checks.
+        if meal != "夜宵":
+            return False
+        if self.supports_style(recipe, "WARM_STOMACH"):
+            return True
+        return (RecommendationEligibilityPolicy.is_side_dish(recipe)
+                and any(t in recipe.name for t in ("清蒸", "白灼", "清炒"))
+                and self.supports_style(recipe, "LIGHT"))
 
     def _validate_recipe(self, recipe: Recipe, allergens: list[str], state: ConversationState,
-                         low_sodium: bool = False) -> DishValidationResult:
+                         low_sodium: bool = False, cooked_eggs: bool = False) -> DishValidationResult:
         violations: list[ConstraintViolation] = []
+        if cooked_eggs and partially_cooked_egg(recipe):
+            violations.append(ConstraintViolation(type="FOOD_SAFETY", expected="全熟蛋", actual=recipe.name, reason="成员食品安全要求"))
         evidence: dict[str, Any] = {}
+        for excluded, cuisine in (("NO_WESTERN", "WESTERN_STYLE"), ("NO_CHINESE", "CHINESE_STYLE")):
+            if excluded in state.style_preferences and self.supports_style(recipe, cuisine):
+                violations.append(ConstraintViolation(type="EXCLUDED_CUISINE", expected=f"避开{STYLE_LABELS[cuisine]}",
+                                                      actual=recipe.name, reason="用户明确排除了该风味"))
         allergen_hits = AllergenValidator.validate(recipe, allergens)
         if allergen_hits:
             violations.append(ConstraintViolation(type="ALLERGEN", expected="不含过敏原", actual="、".join(allergen_hits), reason="用户档案安全约束"))
@@ -137,18 +260,22 @@ class CurrentMenuValidator:
                     type="ONLY_AVAILABLE_INGREDIENTS", expected="核心食材仅限" + "、".join(state.available_ingredients),
                     actual="、".join(disallowed), reason="用户明确表示只能使用现有食材",
                 ))
-        if "PACKABLE" in state.style_preferences and RecommendationEligibilityPolicy.is_liquid_or_beverage(recipe):
-            violations.append(ConstraintViolation(type="PACKABLE", expected="适合携带的固体菜品",
-                                                  actual=recipe.name, reason="汤羹或饮品不适合作为带饭菜品"))
+        if "PACKABLE" in state.style_preferences:
+            if RecommendationEligibilityPolicy.is_liquid_or_beverage(recipe):
+                violations.append(ConstraintViolation(type="PACKABLE", expected="适合携带的固体菜品",
+                                                      actual=recipe.name, reason="汤羹或饮品不适合作为带饭菜品"))
+            elif any(term in recipe.name + recipe.ingredients_raw for term in ("酥皮", "起酥片", "千层酥", "惠灵顿")):
+                violations.append(ConstraintViolation(type="PACKABLE", expected="装盒复热后仍适口",
+                                                      actual=recipe.name, reason="酥皮在饭盒中容易回软"))
         if low_sodium and any(term in recipe.name for term in (
             "腊", "咸", "盐水", "香肠", "泡菜", "榨菜", "酱肉", "麻辣香锅", "火锅", "腌制",
         )):
             violations.append(ConstraintViolation(type="LOW_SODIUM", expected="避免明显高盐加工食材",
                                                   actual=recipe.name, reason="用户档案包含高血压或降压需求"))
-        if "LOW_COMPLEXITY" in state.style_preferences and recipe.estimated_cooking_time > 30:
-            violations.append(ConstraintViolation(type="LOW_COMPLEXITY", expected="单道30分钟内",
-                                                  actual=recipe.estimated_cooking_time, reason="用户要求操作简单省时"))
-        if "HOT_SERVING" in state.style_preferences and any(term in recipe.name for term in ("冰", "冷", "凉拌", "凉粉")):
+        if "LOW_COMPLEXITY" in state.style_preferences and not simple_preparation(recipe):
+            violations.append(ConstraintViolation(type="LOW_COMPLEXITY", expected="30分钟内、步骤简短且无需长时间预处理",
+                                                  actual=recipe.name, reason="用户要求操作简单省时"))
+        if "HOT_SERVING" in state.style_preferences and temperature(recipe)[0] == "COLD":
             violations.append(ConstraintViolation(type="HOT_SERVING", expected="温热食物",
                                                   actual=recipe.name, reason="用户要求热乎食物"))
         if "FAT_LOSS" in state.style_preferences and any(term in recipe.name for term in ("炸", "油条", "酥肉", "五花肉")):
@@ -170,7 +297,10 @@ class CurrentMenuValidator:
             evidence.update(time_evidence)
             if not passed: violations.append(ConstraintViolation(type="MAX_DISH_TIME", expected=state.max_dish_time_minutes,
                                                                   actual=recipe.estimated_cooking_time, reason="单菜制作时间超限"))
-        if state.meal_type and recipe.meal_tags and state.meal_type not in recipe.meal_tags:
+        if (state.max_dish_time_minutes or state.max_total_time_minutes) and recipe.cooking_time_confidence == 0:
+            violations.append(ConstraintViolation(type="INCOMPLETE_COOKING_TIME", expected="成品用时有依据",
+                                                  actual=recipe.name, reason="原步骤只记录到半成品"))
+        if state.meal_type and recipe.meal_tags and not self.fits_meal(recipe, state.meal_type):
             violations.append(ConstraintViolation(type="MEAL_TYPE", expected=state.meal_type,
                                                   actual="、".join(recipe.meal_tags), reason="菜谱餐次标签与当前场景不匹配"))
         evidence.setdefault("spicy", False)
@@ -184,6 +314,7 @@ class CurrentMenuValidator:
     def _disallowed_core_ingredients(recipe: Recipe, allowed: list[str]) -> list[str]:
         pantry_terms = (
             "水", "纯净水", "清水", "温水", "开水", "温开水", "冷水", "食用油", "植物油", "橄榄油", "油", "盐", "糖", "白糖", "细砂糖",
+            "食盐", "食用盐", "精盐", "细盐", "粗盐", "海盐", "低钠盐", "碘盐",
             "白砂糖", "冰糖", "淀粉", "玉米淀粉", "生粉", "生抽", "老抽", "酱油", "醋", "料酒", "蚝油",
             "葱", "小葱", "大葱", "葱花", "葱白", "葱绿", "姜", "姜片", "姜末", "蒜", "大蒜", "蒜末", "蒜蓉",
             "胡椒", "胡椒粉", "黑胡椒", "黑胡椒粉", "白胡椒", "白胡椒粉", "花椒", "花椒粉",
@@ -230,13 +361,19 @@ class FinalConstraintValidator:
         matching_ingredients = {target: any(self.current.recommender._has_ingredient(x, target) for x in menu)
                                 for target in state.desired_ingredients}
         desired_passed = all(matching_ingredients.values())
+        taste_matches = {taste: {recipe.recipe_id: proof for recipe in menu
+                                 if (proof := taste_evidence(recipe, taste)[1])}
+                         for taste in sorted(state.desired_tastes & FLAVOURS.keys())}
+        tastes_passed = all(taste_matches.values())
         choice_results: list[dict[str, Any]] = []
         for group in state.choice_groups:
             values = [str(value) for value in group.get("values", [])]
-            matches = [value for value in values if any(self.current.recommender._has_ingredient(x, value) for x in menu)]
+            matching = {value: [x.name for x in menu if self.current.matches_choice_ingredient(x, value)] for value in values}
+            matches = [value for value, dishes in matching.items() if dishes]
             operator = str(group.get("operator", "ANY_OF")).upper()
             passed = bool(matches) if operator == "ANY_OF" else len(matches) == len(values)
-            choice_results.append({"operator": operator, "values": values, "matches": matches, "passed": passed})
+            choice_results.append({"operator": operator, "values": values, "matches": matches,
+                                   "matching_dishes": [name for value in matches for name in matching[value]], "passed": passed})
         choices_passed = all(item["passed"] for item in choice_results)
         available_matches = {
             target: any(self.current.recommender._has_ingredient(recipe, target) for recipe in menu)
@@ -245,7 +382,7 @@ class FinalConstraintValidator:
         available_coverage_passed = (
             state.ingredient_policy != "ONLY_AVAILABLE" or all(available_matches.values())
         )
-        total_estimate = max((x.estimated_cooking_time for x in menu), default=0) + max(0, len(menu) - 1) * 3
+        total_estimate = parallel_cooking_minutes(menu)
         total_passed = state.max_total_time_minutes is None or total_estimate <= state.max_total_time_minutes
         blueprint_result = self._validate_blueprint(menu, state.menu_blueprint)
         dish_group_results: list[dict[str, Any]] = [{
@@ -281,7 +418,7 @@ class FinalConstraintValidator:
             })
         count_constraints_passed = all(item["passed"] for item in count_constraint_results)
         dish_count_passed = state.dish_count is None or len(menu) == state.dish_count
-        member_result = self._validate_members(menu, state)
+        member_result = self.current.validate_members(menu, state)
         meal_components = {
             recipe.recipe_id: not (
                 RecommendationEligibilityPolicy.is_beverage(recipe)
@@ -295,27 +432,25 @@ class FinalConstraintValidator:
             state.menu_blueprint.get("NOODLE") == 1 and state.menu_blueprint.get("SIDE_DISH") == 1
         )
         nutrition_passed = not nutrition_required or bool(nutrition_result["balanced"])
-        style_checks = {
-            style: any(self.current.supports_style(recipe, style) for recipe in menu)
-            for style in state.style_preferences
-            if style in {
-                "HOME_STYLE", "LIGHT_FRESH", "LIGHT", "BLOOD_QI_SUPPORT", "FAT_LOSS",
-                "WARM_STOMACH", "HOT_SERVING", "PRESENTABLE", "SOFT_TEXTURE",
-            }
-        }
+        styles = [style for style in STYLE_LABELS if style in state.style_preferences]
+        style_evidence = {recipe.recipe_id: {style: evidence for style in styles
+                                             if (evidence := self.current.style_evidence(recipe, style))}
+                          for recipe in menu}
+        style_checks = {style: any(style in facts for facts in style_evidence.values()) for style in styles}
         styles_passed = all(style_checks.values())
         ingredient_reuse = SharedIngredientOptimizer.reuse_coverage(menu)
         reuse_required = "SHARED_INGREDIENTS" in state.style_preferences
-        reuse_passed = not reuse_required or ingredient_reuse["coverage"] >= .60
-        passed = (result.passed and eligibility_passed and desired_passed and choices_passed and total_passed
+        reuse_passed = not reuse_required or ingredient_reuse["covered_dishes"] >= 2
+        passed = (result.passed and eligibility_passed and desired_passed and tastes_passed and choices_passed and total_passed
                   and available_coverage_passed and blueprint_result["passed"] and dish_group_counts_passed
                   and count_constraints_passed
                   and dish_count_passed
-                  and member_result["passed"] and meal_components_passed and nutrition_passed)
+                  and member_result["passed"] and meal_components_passed and nutrition_passed and reuse_passed)
         failure_reasons: list[str] = []
         if not result.passed: failure_reasons.append("菜品级硬约束")
         if not eligibility_passed: failure_reasons.append("非完整成品菜")
         if not desired_passed: failure_reasons.append("指定食材")
+        if not tastes_passed: failure_reasons.append("指定口味缺少菜谱依据")
         if not choices_passed: failure_reasons.append("备选主菜")
         if not available_coverage_passed: failure_reasons.append("现有食材覆盖")
         if not total_passed: failure_reasons.append("整体时间限制")
@@ -327,8 +462,7 @@ class FinalConstraintValidator:
         if not meal_components_passed: failure_reasons.append("饮品或甜点不能替代正餐菜品")
         if not nutrition_passed: failure_reasons.append("主食蛋白质蔬菜结构")
         if not styles_passed: failure_reasons.append("场景风格证据")
-        # 食材复用是"最好能共用"的偏好，不是安全红线：达不到就如实说明，
-        # 不能因为一句"别做两套"就把整桌菜退回去让用户重说一遍。
+        if not reuse_passed: failure_reasons.append("至少两道菜共用一种主料")
         suggestions: list[str] = []
         # 场景风格（家常、清淡、暖胃…）是口味偏好，不是安全红线：
         # 早餐只有三个位置，硬要求每一条风格都有菜可举证，整份三日计划都会配不出来。
@@ -338,7 +472,7 @@ class FinalConstraintValidator:
             suggestions.append(
                 f"当前{len(menu)}道菜里有{ingredient_reuse['covered_dishes']}道共用主料，"
                 "想更省事可以再指定一两样主料让我按它配菜")
-        return {"all_passed": passed,
+        return {"all_passed": passed, "taste_matches": taste_matches, "desired_tastes_passed": tastes_passed,
                 "dish_results": [x.model_dump(mode="json") for x in result.dish_results],
                 "invalid_recipe_ids": result.invalid_recipe_ids, "desired_ingredients": matching_ingredients,
                 "recommendation_eligibility": eligibility, "recommendation_eligibility_passed": eligibility_passed,
@@ -352,8 +486,9 @@ class FinalConstraintValidator:
                 "dish_count_passed": dish_count_passed, "member_constraints": member_result,
                 "meal_components": meal_components, "meal_components_passed": meal_components_passed,
                 "nutrition_structure": nutrition_result, "nutrition_structure_passed": nutrition_passed,
-                "style_checks": style_checks, "style_checks_passed": styles_passed,
-                "ingredient_reuse": ingredient_reuse, "ingredient_reuse_passed": reuse_passed,
+                "style_evidence": style_evidence, "style_checks": style_checks, "style_checks_passed": styles_passed,
+                "ingredient_reuse": ingredient_reuse, "ingredient_reuse_required": reuse_required,
+                "ingredient_reuse_passed": reuse_passed,
                 "suggestions": suggestions,
                 "estimated_total_minutes": total_estimate, "max_total_time_minutes": state.max_total_time_minutes,
                 "total_time_passed": total_passed,
@@ -375,16 +510,3 @@ class FinalConstraintValidator:
                   "NOODLE": noodle_count, "SIDE_DISH": side_count}
         passed = all(actual.get(role) == expected for role, expected in blueprint.items())
         return {"passed": passed, "expected": dict(blueprint), "actual": actual}
-
-    def _validate_members(self, menu: list[Recipe], state: ConversationState) -> dict[str, Any]:
-        spicy_flags = [not self.current.spicy.evaluate(recipe)[0] for recipe in menu]
-        checks = {
-            "spicy_option": "MEMBER_SPICY" not in state.member_constraints or any(spicy_flags),
-            "non_spicy_option": "MEMBER_NO_SPICY" not in state.member_constraints or any(not x for x in spicy_flags),
-        }
-        if any(context.get("exclude_tastes") for context in state.participant_contexts):
-            checks["restricted_member_option"] = any(not x for x in spicy_flags)
-        if any("SOFT_TEXTURE" in context.get("styles", []) for context in state.participant_contexts):
-            checks["soft_option"] = any(any(term in recipe.document for term in ("蒸", "炖", "煮", "粥", "羹", "软"))
-                                        for recipe in menu)
-        return {"passed": all(checks.values()), "checks": checks}

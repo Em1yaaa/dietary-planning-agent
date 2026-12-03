@@ -43,6 +43,30 @@ def send(harness, query="今晚家常晚餐", **kwargs):
     return harness[0].post("/v1/chat/completions", json={"userid": "user01", "query": query, **kwargs})
 
 
+def test_taste_clarification_and_verified_change_over_api(harness, source):
+    from app.conversation.taste import evidence
+
+    def turn(query, **options):
+        response = send(harness, query, **options)
+        assert response.status_code == 200
+        return json.loads(response.json()["choices"][0]["message"]["content"])
+
+    first = turn("今晚想吃清淡一点的家常饭")
+    session = first["session_id"]
+    harness[1].parsed = LLMParseResult(intent="ADD_CONSTRAINT")
+    question = turn("口味重一点", session_id=session)
+    assert question["status"] == "needs_clarification" and question["recipes"] == first["recipes"]
+    harness[1].parsed = LLMParseResult(intent="REPLACE_ONE", target_recipe_names=[first["recipes"][-1]["name"]],
+                                       planning={"people_count": 5}, ambiguity=True, clarification_question="换哪道？")
+    result = turn("辣一点", session_id=session)
+    assert result["status"] == "ok" and result["participant_count"] == first["participant_count"]
+    changed = [(old["id"], new["id"]) for old, new in zip(first["recipes"], result["recipes"]) if old != new]
+    assert len(result["recipes"]) == len(first["recipes"]) and len(changed) == 1
+    old, new = (source[0].get(rid) for rid in changed[0])
+    assert evidence(new, "辣")[0] > evidence(old, "辣")[0]
+    assert evidence(new, "辣")[1] in result["message"]
+
+
 def test_standard_json_and_sse(harness):
     schema = harness[0].get("/openapi.json").json()
     assert "userid" in schema["paths"]["/v1/chat/completions"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
@@ -52,6 +76,11 @@ def test_standard_json_and_sse(harness):
     result = json.loads(data["choices"][0]["message"]["content"])
     assert result["status"] == "ok", result
     assert result["recipes"] and all(set(item) == {"id", "name"} for item in result["recipes"])
+    meal = result["meals"][0]
+    intake = meal["intake_plan"]
+    assert [d["recipe_id"] for d in intake["dishes"]] == [r["id"] for r in meal["recipes"]]
+    assert len(intake["participants"]) == result["participant_count"]
+    assert meal["structure"]["hot_count"] + meal["structure"]["cold_count"] + meal["structure"]["unknown_temperature_count"] == len(meal["recipes"])
     assert response.headers["x-session-id"] == result["session_id"]
     streamed = send(harness, stream=True)
     chunks = [json.loads(line[6:]) for line in streamed.text.splitlines()
@@ -171,6 +200,60 @@ def test_explicit_people_count_is_not_lost(harness):
 def test_polite_question_is_still_a_planning_request(harness):
     result = send(harness, "帮我安排一顿晚餐可以吗？").json()["result"]
     assert result["status"] == "ok" and result["recipes"]
+
+
+def test_default_people_and_member_portions_do_not_follow_incidental_model_counts(harness):
+    harness[1].parsed = LLMParseResult(intent="CLARIFY", clarification_needed=True,
+                                        clarification_question="这顿饭是几个人吃？")
+    first = send(harness, "帮我安排晚饭").json()["result"]
+    assert first["status"] == "ok" and first["participant_count"] == 1
+    harness[1].parsed = LLMParseResult(intent="INITIAL_PLAN", planning={"people_count": 1})
+    family = send(harness, "小孩不吃辣，老人牙口不好，安排一顿晚餐").json()["result"]
+    assert family["status"] == "ok" and family["participant_count"] == 2
+    rows = family["meals"][0]["intake_plan"]["participants"]
+    assert {p["name"] for p in rows} == {"小孩", "老人"}
+    assert all(any(p["portions"].values()) and p["reference"] is None for p in rows)
+    harness[1].parsed = LLMParseResult(intent="ADD_CONSTRAINT", planning={"people_count": 1})
+    follow = send(harness, "再清淡一点", session_id=family["session_id"]).json()["result"]
+    assert follow["participant_count"] == 2
+
+
+def test_evaluation_total_time_survives_followup_and_distinguishes_per_dish(harness):
+    first = send(harness, "帮我安排半小时内能搞定的晚饭").json()["result"]
+    assert first["status"] == "ok"
+    time = first["meals"][0]["cooking_time"]
+    assert time["estimated_total_minutes"] <= time["max_total_time_minutes"] == 30
+    harness[1].parsed = LLMParseResult(intent="QUERY_PLAN")
+    second = send(harness, "现在的菜单是什么？", session_id=first["session_id"]).json()["result"]
+    assert second["meals"][0]["cooking_time"] == time
+    harness[1].parsed = LLMParseResult(intent="INITIAL_PLAN")
+    single = send(harness, "每道菜最多二十分钟，给我一份晚餐").json()["result"]
+    assert single["status"] == "ok"
+    meal = single["meals"][0]
+    assert meal["cooking_time"]["max_dish_time_minutes"] == 20
+    assert meal["cooking_time"]["max_total_time_minutes"] is None
+    assert all(r["estimated_minutes"] <= 20 for r in meal["recipes"])
+
+
+def test_duplicate_member_descriptions_do_not_give_both_people_the_same_restriction():
+    from app.nutrition import diners
+    contexts = [{"participant": "participant_1", "prefer_tastes": ["辣"]},
+                {"participant": "participant_2", "exclude_tastes": ["辣"]},
+                {"label": "不吃辣的家人", "exclude_tastes": ["辣"]}]
+    first, second = diners({}, 2, contexts)
+    assert "辣" not in first.get("exclude_tastes", [])
+    assert second["exclude_tastes"] == ["辣"]
+
+
+def test_common_salt_does_not_count_as_shared_meal_prep():
+    from types import SimpleNamespace
+    from app.optimization import SharedIngredientOptimizer
+    def recipe(name, ingredients):
+        return SimpleNamespace(name=name, ingredients=[SimpleNamespace(canonical_name=i) for i in ingredients])
+    a = recipe("蒸鱼", ["鲈鱼", "食盐"])
+    b = recipe("烤口蘑", ["口蘑", "食盐"])
+    assert SharedIngredientOptimizer.overlap_score([a, b]) == 0
+    assert not SharedIngredientOptimizer.reuse_coverage([a,b])["reused_core_ingredients"]
 
 
 def test_food_group_is_an_alternative_group_not_a_literal_ingredient(harness):

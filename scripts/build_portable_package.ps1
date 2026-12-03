@@ -39,8 +39,17 @@ function Copy-ProjectTree {
 }
 
 $referenceDirectoryName = -join @([char]21442, [char]32771, [char]36164, [char]26009)
-foreach ($directory in @("app", "evaluation", "scripts", "tests", "output\pdf", "output\api", $referenceDirectoryName, "frontend\src", "frontend\public", "frontend\build", "data\indexes")) {
+foreach ($directory in @("app", "evaluation", "scripts", "tests", "output\pdf", "output\api", "frontend\src", "frontend\public", "frontend\build", "data\indexes")) {
     Copy-ProjectTree -RelativePath $directory
+}
+
+# Runtime datasets and the competition brief live at the reference root.
+# Historical submissions are kept separately from portable releases.
+$referenceSource = Join-Path $projectRoot $referenceDirectoryName
+$referenceTarget = Join-Path $stageRoot $referenceDirectoryName
+New-Item -ItemType Directory -Path $referenceTarget -Force | Out-Null
+Get-ChildItem -LiteralPath $referenceSource -File | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $referenceTarget -Force
 }
 
 foreach ($file in @(

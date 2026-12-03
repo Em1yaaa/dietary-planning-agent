@@ -29,7 +29,10 @@ STYLE_ALIASES: dict[str, str] = {
     "WARM_STOMACH": "WARM_STOMACH", "暖胃": "WARM_STOMACH",
     "MILD_SIDE_DISH": "MILD_SIDE_DISH", "不抢味": "MILD_SIDE_DISH", "清淡小菜": "MILD_SIDE_DISH",
     "PRESENTABLE": "PRESENTABLE", "正式": "PRESENTABLE", "仪式感": "PRESENTABLE",
-    "体面/招待": "PRESENTABLE", "招待": "PRESENTABLE",
+    "HOSTING": "HOSTING", "体面/招待": "HOSTING", "招待": "HOSTING", "宴客": "HOSTING",
+    "WESTERN_STYLE": "WESTERN_STYLE", "西式": "WESTERN_STYLE", "西餐": "WESTERN_STYLE",
+    "CHINESE_STYLE": "CHINESE_STYLE", "中式": "CHINESE_STYLE", "中餐": "CHINESE_STYLE",
+    "NO_WESTERN": "NO_WESTERN", "NO_CHINESE": "NO_CHINESE",
     "HOT_SERVING": "HOT_SERVING", "热乎": "HOT_SERVING", "温热": "HOT_SERVING",
     "FAT_LOSS": "FAT_LOSS", "减脂": "FAT_LOSS", "控制体重": "FAT_LOSS",
     "BALANCED": "BALANCED", "营养均衡": "BALANCED",
@@ -144,6 +147,7 @@ class ConversationIntent(BaseModel):
     include_ingredients: list[str] = Field(default_factory=list)
     exclude_ingredients: list[str] = Field(default_factory=list)
     include_tastes: list[str] = Field(default_factory=list)
+    taste_adjustments: dict[str, int] = Field(default_factory=dict)
     exclude_tastes: list[str] = Field(default_factory=list)
     cooking_methods: list[str] = Field(default_factory=list)
     health_goals: list[str] = Field(default_factory=list)
@@ -190,17 +194,38 @@ class SemanticPreferenceResolver:
         "没什么精神": "BLOOD_QI_SUPPORT", "补气血": "BLOOD_QI_SUPPORT", "带去公司": "PACKABLE",
         "胃口不太好": "LIGHT_FRESH", "清淡": "LIGHT", "下饭": "APPETIZING",
         "淡口": "LIGHT",
+        "软烂": "SOFT_TEXTURE", "好嚼": "SOFT_TEXTURE", "容易嚼": "SOFT_TEXTURE",
+        "热腾腾": "HOT_SERVING", "热汤热饭": "HOT_SERVING", "暖和一下胃": "WARM_STOMACH",
         "食材能共用": "SHARED_INGREDIENTS", "不想分开做": "SHARED_INGREDIENTS",
         "食材尽量共用": "SHARED_INGREDIENTS", "尽量共用食材": "SHARED_INGREDIENTS",
         "同一批食材": "SHARED_INGREDIENTS", "控制体重": "FAT_LOSS", "管理体重": "FAT_LOSS",
         "别费事": "LOW_COMPLEXITY", "省事": "LOW_COMPLEXITY", "操作简便": "LOW_COMPLEXITY",
         "不想做太复杂": "LOW_COMPLEXITY", "不想太复杂": "LOW_COMPLEXITY",
+        "别太复杂": "LOW_COMPLEXITY", "别做太复杂": "LOW_COMPLEXITY",
         "别整得太难做": "LOW_COMPLEXITY", "别搞得太难": "LOW_COMPLEXITY",
-        "招待": "PRESENTABLE", "体面": "PRESENTABLE", "别太撑": "SMALL_PORTION",
+        "体面": "PRESENTABLE", "别太撑": "SMALL_PORTION",
     }
 
     def resolve(self, text: str) -> list[str]:
-        return list(dict.fromkeys(value for phrase, value in self.mapping.items() if phrase in text))
+        styles = [value for phrase, value in self.mapping.items() if phrase in text]
+        for match in re.finditer(r"西餐|西式|中餐|中式|招待|宴客|请客|待客|客人来|来客人|朋友来家|请(?:几[个位]?人|朋友|同事|亲友|亲戚)(?:来|到)家", text):
+            prefix = text[max(0, match.start() - 6):match.start()]
+            word = match.group()
+            negated = re.search(r"(?:不想|不要|不喜欢|不|不用|别)(?:做|吃|选|走|搞|想吃)?(?:一顿)?$", prefix)
+            if word in {"西餐", "西式", "中餐", "中式"}:
+                if negated:
+                    styles.append("NO_WESTERN" if word.startswith("西") else "NO_CHINESE")
+                else:
+                    styles = [s for s in styles if s not in {"WESTERN_STYLE", "CHINESE_STYLE"}]
+                    styles.append("WESTERN_STYLE" if word.startswith("西") else "CHINESE_STYLE")
+            elif not negated:
+                styles.append("HOSTING")
+        for clause in re.split(r"[，。！？；,.!?;]", text):
+            if re.search(r"(?:不要|不想|不用|别).*?(?:共用|公用|同一种)", clause):
+                continue
+            if re.search(r"食材[共公]用|[共公]用(?:一种)?(?:食材|主料)|(?:两|2)道菜.*同一种(?:食材|主料)", clause):
+                styles.append("SHARED_INGREDIENTS")
+        return list(dict.fromkeys(styles))
 
 
 class ConversationIntentParser:
@@ -257,9 +282,13 @@ class ConversationIntentParser:
         if re.search(r"这个.*菜.*换掉", text) and len(matching) == 1:
             return ConversationIntent(action=IntentAction.REPLACE_SPECIFIC_DISH, target_scope=TargetScope.SPECIFIC_DISH,
                                       target_recipe_names=matching, replace_count=1)
-        if re.search(r"换(?:一|1)道|换(?:一|1)个|其中一(?:道|个)", text):
-            tastes = [x for x in ("辣", "酸", "甜", "清淡") if x in text]
+        if re.search(r"换(?:一|1)道|换(?:一|1)个|其中一(?:道|个)|(?:第[一二三四五六七八九十两\d]+|最后一)[道个][^，。；]*换|换掉(?:第[一二三四五六七八九十两\d]+|最后一)[道个]", text) or (matched and "换成" in text):
+            subject, _, replacement = text.partition("换")
+            replacement = re.split(r"[，,。；;]", replacement, maxsplit=1)[0]
+            tastes = [x for x in ("辣", "酸", "甜", "清淡") if x in replacement and f"不{x}" not in replacement]
             return ConversationIntent(action=IntentAction.REPLACE_ONE, target_scope=TargetScope.ONE_DISH,
+                                      target_recipe_names=[name for name in matched if self._short_name(name) in subject],
+                                      include_ingredients=self._ingredients(replacement) if replacement.startswith(("成", "为")) else [],
                                       include_tastes=tastes, replace_count=1,
                                       patches=[ConstraintPatchModel(type="TASTE", operator="MATCH_ONE", value=tastes)])
         if re.search(r"全部换|都换成|全部来", text):
@@ -349,6 +378,11 @@ class ConversationIntentParser:
 
     def _cardinality(self, text: str, current_menu: list[Any]) -> tuple[str, int, str] | None:
         compact = re.sub(r"\s+", "", text)
+        # Durations, diner counts and meal portions have separate dimensions.
+        # Their numbers and comparators cannot set the number of dishes.
+        quantity = r"[零一二两三四五六七八九十\d]+"
+        compact = re.sub(rf"(?:最多|至少|最少|至多|不少于|不超过|别超过)?"
+                         rf"(?:{quantity}|半)(?:个?小时|分钟|个?人(?:份)?|[份顿](?:早|午|晚)(?:餐|饭))", "", compact)
         number_matches = list(re.finditer(r"([零一二两三四五六七八九十\d]+)(?:个|道|份|种|碗)?", compact))
         parsed_numbers = [(match, self._number(match.group(1))) for match in number_matches]
         valid_numbers = [(match, value) for match, value in parsed_numbers
@@ -409,7 +443,7 @@ class ConversationIntentParser:
         include = self._included_ingredients(text)
         exclude = self._excluded_ingredients(text)
         include = [value for value in include if value not in exclude]
-        exclude_tastes = ["辣"] if re.search(r"不想吃辣|不要辣|不辣|别.*辣|一点辣(?:味)?都(?:不想碰|不要)|不太能吃辣", text) else []
+        exclude_tastes = ["辣"] if re.search(r"不想吃辣|不吃辣|不能吃辣|不要辣|不辣|别[^，,。；;]*辣|一点辣(?:味)?都(?:不想碰|不要)|不太能吃辣", text) else []
         include_tastes = ["辣"] if re.search(r"想吃辣|可以吃辣|稍微.*辣|整体.*辣", text) and not exclude_tastes else []
         # 素食是"整类排除"而不是某一种食材：用户说"我是素食"却端上蹄花汤，是最典型的翻车。
         vegetarian_categories: list[str] = []
@@ -504,7 +538,7 @@ class ConversationIntentParser:
             ingredient_policy=ingredient_policy, choice_groups=choice_groups, menu_blueprint=menu_blueprint,
             exclude_categories=vegetarian_categories,
             confidence=.95 if any((patches, meal, styles, health, people, dish_types, available,
-                                   vegetarian_categories)) else .65,
+                                   vegetarian_categories, member_constraints)) else .65,
         )
 
     def _menu_blueprint(self, text: str, dish_types: list[str],

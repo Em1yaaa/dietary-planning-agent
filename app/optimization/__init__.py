@@ -35,11 +35,15 @@ class CompatibilityMatrix:
 class SharedIngredientOptimizer:
     pantry_terms: ClassVar[set[str]] = {
         "水", "清水", "纯净水", "温水", "开水", "冷水", "热水", "凉水", "冰水",
-        "食用油", "植物油", "盐", "糖", "白糖", "冰糖", "淀粉", "生粉",
+        "食用油", "植物油", "盐", "食盐", "食用盐", "精盐", "细盐", "粗盐", "低钠盐", "碘盐",
+        "糖", "白糖", "冰糖", "淀粉", "生粉",
         "生抽", "老抽", "酱油", "料酒", "醋", "白醋", "香醋", "胡椒粉", "白胡椒粉", "黑胡椒粉",
         "葱", "姜", "蒜", "大蒜", "葱姜水", "味精", "鸡精", "小米辣", "辣椒", "花椒", "豆豉",
         "白砂糖", "芝麻油", "香油", "鸡粉", "陈醋", "米醋", "香葱", "葱花", "蒜末", "姜片",
         "蚝油", "蒸鱼豉油", "辣椒油", "豆瓣酱", "甜面酱", "沙茶酱", "辣椒酱", "番茄酱",
+        "小葱", "蒜头", "蒜瓣", "生姜", "胡椒", "鱼露", "海盐", "细砂糖", "玉米淀粉", "干辣椒",
+        "玉米油", "花生油", "大豆油", "菜籽油", "色拉油", "橄榄油", "茶油", "麻油", "黄油",
+        "黑胡椒", "白胡椒", "肉桂", "肉豆蔻", "香叶", "八角", "五香粉", "十三香", "孜然粉",
     }
 
     # "去皮土豆"和"土豆"是同一笔采购。菜谱里写了加工状态的（去皮/水发/新鲜…），
@@ -78,39 +82,46 @@ class SharedIngredientOptimizer:
             if stripped == result:
                 break
             result = stripped
-        return result
+        return {"西红柿": "番茄", "蕃茄": "番茄", "马铃薯": "土豆"}.get(result, result)
 
     @classmethod
     def core_ingredients(cls, recipe: Recipe) -> set[str]:
         names = {cls._canonical(item.canonical_name) for item in recipe.ingredients if item.canonical_name}
-        return {name for name in names if name
+        return {name for name in names if name and name != "油"
                 and not any(name == term or name.startswith(term) for term in cls.pantry_terms)}
 
-    @staticmethod
-    def overlap_score(selected: list[Recipe]) -> float:
+    @classmethod
+    def overlap_score(cls, selected: list[Recipe]) -> float:
         if len(selected) < 2: return 0.0
-        sets = [{x.canonical_name for x in recipe.ingredients} for recipe in selected]
+        sets = [cls.core_ingredients(recipe) for recipe in selected]
         pair_scores = [len(a & b) / max(1, len(a | b)) for i, a in enumerate(sets) for b in sets[i+1:]]
         return sum(pair_scores) / len(pair_scores) if pair_scores else 0.0
 
-    @classmethod
-    def reuse_coverage(cls, selected: list[Recipe]) -> dict[str, Any]:
-        sets = [cls.core_ingredients(recipe) for recipe in selected]
+    @staticmethod
+    def shared_ingredients(sets: list[set[str]]) -> tuple[list[str], int]:
         counts: dict[str, int] = {}
         for ingredients in sets:
             for ingredient in ingredients:
                 counts[ingredient] = counts.get(ingredient, 0) + 1
         reused = sorted(name for name, count in counts.items() if count >= 2)
         covered_dishes = sum(any(name in reused for name in ingredients) for ingredients in sets)
+        return reused, covered_dishes
+
+    @classmethod
+    def reuse_coverage(cls, selected: list[Recipe]) -> dict[str, Any]:
+        sets = [cls.core_ingredients(recipe) for recipe in selected]
+        reused, covered_dishes = cls.shared_ingredients(sets)
         return {
             "coverage": covered_dishes / max(1, len(selected)),
             "covered_dishes": covered_dishes,
             "total_dishes": len(selected),
             "reused_core_ingredients": reused,
+            "shared_dishes": {name: [recipe.name for recipe, ingredients in zip(selected, sets)
+                                     if name in ingredients] for name in reused},
         }
 
 
-class BanquetOptimizer:
+class HouseholdMenuOptimizer:
     def optimize(self, recipes: list[Recipe], users: list[dict[str, Any]], matrix: dict[str, dict[str, CompatibilityCell]],
                  dish_count: int, time_limit: int | None = None) -> tuple[list[Recipe], dict[str, Any]]:
         model = cp_model.CpModel(); variables = [model.new_bool_var(f"dish_{i}") for i in range(len(recipes))]

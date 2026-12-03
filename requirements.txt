@@ -9,10 +9,10 @@ rank-bm25>=0.2.2
 ortools>=9.10,<9.12
 openai>=1.50
 # LangChain 编排（报告 p8「LangChain 编排引擎」/ p11 多链协同）
-# app/langdiet/chain.py 的 ChatPromptTemplate | ChatOpenAI | JsonOutputParser、
-# app/rag 的 BaseRetriever 适配都依赖这两个包；缺失时全部静默降级为规则链。
+# 对话入口使用 Runnable、ChatOpenAI 和 EnsembleRetriever。
 langchain-core>=1.8,<2
 langchain-openai>=1.8,<2
+langchain-classic>=1,<2
 # 报告 p11「FAISS 向量库 · 菜谱相似召回」
 faiss-cpu>=1.16,<2
 # Chroma 服务端向量库（CHROMA_URL 有值时优先使用；缺失会降级到 FAISS+BM25，

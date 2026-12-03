@@ -4,6 +4,21 @@ from typing import Any
 import yaml
 
 
+def requires_cooked_eggs(profile: dict[str, Any]) -> bool:
+    age = profile.get("年龄", profile.get("age"))
+    labels = [str(v) for key in ("特殊人群", "diagnosed_conditions", "健康需求", "health_goals")
+              for v in profile.get(key) or []]
+    return (str(age).isdigit() and int(age) < 5) or any(
+        term in label for label in labels for term in ("孕妇", "孕期", "妊娠", "怀孕"))
+
+
+def partially_cooked_egg(recipe) -> bool:
+    if "蛋" not in recipe.ingredients_raw:
+        return False
+    return any(word in recipe.name for word in ("温泉蛋", "溏心蛋", "糖心蛋", "半熟蛋", "生蛋拌")) or any(
+        word in (recipe.steps_raw or "") for word in ("蛋黄呈流心", "保持蛋黄半熟", "蛋黄仍呈液态", "蛋黄呈溏心"))
+
+
 class HealthRuleRegistry:
     def __init__(self, path: Path | None = None) -> None:
         source = path or Path(__file__).with_name("health_rules.yaml")

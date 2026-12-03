@@ -22,6 +22,7 @@ from app.conversation.intent import IntentAction
 from app.langdiet.cql import CQLQuery, CQLTemplates
 from app.langdiet.dictionary import EntityDictionary
 from app.langdiet.templates import Candidate, TemplateChain
+from app.llm import bailian_models, bailian_text_mode, text_endpoint
 
 # 模板链达到这个分数就不再问模型。0.75 是「看一眼就知道」与「需要语义理解」的分界，
 # 低于它的样本才真正需要大模型。
@@ -156,7 +157,7 @@ class LangChainLLM:
     """LangChain 侧的大模型链。懒加载，未配置时不阻塞规则链。"""
 
     def __init__(self, model: str | None = None, temperature: float = 0.0) -> None:
-        self.model = model or os.getenv("QWEN_INTENT_MODEL") or os.getenv("QWEN_MODEL") or "qwen3.8-max-0902"
+        self.model = model or bailian_models().intent
         self.temperature = temperature
         self._single = None
         self._batch = None
@@ -168,12 +169,18 @@ class LangChainLLM:
     def _llm(self):
         from langchain_openai import ChatOpenAI
 
-        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-        if not api_key:
+        endpoint = text_endpoint()
+        if not endpoint.api_key:
             return None
-        base_url = os.getenv("QWEN_BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        return ChatOpenAI(model=self.model, api_key=api_key, base_url=base_url,
-                          temperature=self.temperature, timeout=60, max_retries=1)
+        options = dict(api_key=endpoint.api_key, base_url=endpoint.base_url, temperature=self.temperature,
+                       timeout=60, max_retries=1,
+                       extra_body=endpoint.thinking_options() if bailian_text_mode() != "demo" else None)
+        primary = ChatOpenAI(model=self.model, **options)
+        models = bailian_models()
+        if self.model == models.intent == "deepseek-v4.1-flash" and models.fallback:
+            from app.chain.llm import model_with_backup
+            return model_with_backup(primary, self.model, ChatOpenAI(model=models.fallback, **options), models.fallback)
+        return primary
 
     def _build_single(self):
         from langchain_core.output_parsers import JsonOutputParser

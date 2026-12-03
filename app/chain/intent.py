@@ -97,7 +97,8 @@ class IntentChain:
         payload: IntentStageInput = stage["payload"]
         started = time.perf_counter()
         try:
-            intent = self.llm_recognizer(payload.message, payload.context)  # type: ignore[misc]
+            context = {**payload.context, "has_plan": payload.has_plan, "current_menu_names": payload.current_menu_names}
+            intent = self.llm_recognizer(payload.message, context)  # type: ignore[misc]
         except Exception:  # noqa: BLE001 - 兜底失败即降级，不打断对话
             return stage
         return {

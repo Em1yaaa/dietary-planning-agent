@@ -1,18 +1,19 @@
 import base64
 import binascii
+import json
 import os
-from collections import Counter
+import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from app.llm.diet_gateway import SourceChoice, preference, save_preference
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.core import RecipeRepository
-from app.knowledge_graph import KnowledgeGraphUnavailable, Neo4jKnowledgeGraph
+from app.core import REPORTS, RecipeRepository
 from app.product.models import UserAccount
 from app.product.services import (
     IngredientReadinessService,
@@ -22,7 +23,6 @@ from app.product.services import (
 )
 from app.product.store import ProductStore
 from app.recommendation import (
-    GroupMealRecommendationService,
     SingleMealRecommendationService,
     scenario_exclusions,
 )
@@ -60,6 +60,7 @@ class PlanRequest(BaseModel):
 
 
 class ShoppingListRequest(BaseModel):
+    manual: bool = False
     plan_id: str | None = None
     recipe_ids: list[str] = Field(default_factory=list, max_length=100)
     title: str = Field(default="本周待采购食材", min_length=1, max_length=160)
@@ -127,21 +128,16 @@ class ImportReviewRequest(BaseModel):
     reject_reason: str | None = None
 
 
-class ProfilePatch(BaseModel):
-    data: dict[str, Any]
-
-
 class UserPatch(BaseModel):
-    role: str | None = None
-    status: str | None = None
-    profile_id: str | None = None
+    model_config = {"extra": "forbid"}
+    status: Literal["ACTIVE", "DISABLED"]
 
 
 class UserCreate(BaseModel):
+    model_config = {"extra": "forbid"}
     username: str = Field(min_length=3, max_length=80)
     password: str = Field(min_length=10, max_length=200)
     role: str = "USER"
-    profile_id: str | None = None
 
 
 class PasswordResetRequest(BaseModel):
@@ -153,8 +149,6 @@ def create_product_router(
     repository: RecipeRepository,
     recommender: SingleMealRecommendationService,
     profiles: dict[str, dict[str, Any]],
-    knowledge_graph: Neo4jKnowledgeGraph,
-    group_recommender: GroupMealRecommendationService | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
     bearer = HTTPBearer(auto_error=False)
@@ -177,18 +171,54 @@ def create_product_router(
             raise HTTPException(403, "此功能仅管理员可用")
         return account
 
+    @router.get("/model-source")
+    def model_source(account: Annotated[UserAccount, Depends(current_account)]) -> dict:
+        return preference(store, account)
+
+    @router.put("/model-source")
+    def set_model_source(choice: SourceChoice, account: Annotated[UserAccount, Depends(current_account)]) -> dict:
+        return save_preference(store, account, choice)
+
+    run_lock = threading.Lock()
+
+    def with_nutrition_benchmark(report: dict[str, Any]) -> dict[str, Any]:
+        path = REPORTS / "nutrition_acceptance.json"
+        if path.is_file():
+            study = json.loads(path.read_text(encoding="utf-8"))
+            report["nutrition_acceptance"] = {key: study[key] for key in ("generated_at", "summary", "recipe_count", "complete_recipes")}
+            if study.get("protocol", {}).get("summary"):
+                report["nutrition_acceptance"]["protocol"] = {key: study["protocol"][key] for key in ("scope", "attempts", "summary")}
+        return report
+
+    @router.get("/evaluation/latest", dependencies=[Depends(require_admin)])
+    def evaluation_latest() -> dict[str, Any]:
+        path = REPORTS / "latest.json"
+        if not path.is_file():
+            return {"status": "not_run"}
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report.pop("multi_user", None)  # Compatibility with older installation reports.
+        return with_nutrition_benchmark(report)
+
+    @router.post("/evaluation/run", dependencies=[Depends(require_admin)])
+    def evaluation_run() -> dict[str, Any]:
+        from evaluation.harness.run import main
+
+        if not run_lock.acquire(blocking=False):
+            raise HTTPException(409, "已有评测正在运行")
+        try:
+            return with_nutrition_benchmark(main())
+        finally:
+            run_lock.release()
+
     def merged_profile(profile_id: str | None) -> dict[str, Any]:
         if not profile_id or profile_id not in profiles:
             raise HTTPException(404, "健康档案不存在")
         return {**profiles[profile_id], **store.profile_override(profile_id)}
 
     def account_profile(account: UserAccount) -> dict[str, Any]:
-        if account.role == "ADMIN" and not account.profile_id:
-            return merged_profile(next(iter(profiles)))
+        if account.role != "USER":
+            raise HTTPException(403, "健康档案仅对用户本人开放")
         return merged_profile(account.profile_id)
-
-    def user_for_profile(profile_id: str | None) -> str | None:
-        return f"user-{profile_id}" if profile_id else None
 
     @router.post("/auth/login")
     def login(payload: LoginRequest, request: Request) -> dict[str, Any]:
@@ -288,6 +318,11 @@ def create_product_router(
         recipe = repository.get(recipe_id)
         if recipe is None:
             raise HTTPException(404, "菜谱不存在")
+        if account.role == "ADMIN":
+            result = presenter.present(recipe)
+            result.pop("recommendation_reason")
+            result.pop("ingredient_readiness")
+            return result
         store.log_recipe_click(account.id, recipe_id)
         result = presenter.present(recipe, account_profile(account), store.list_fridge(account.id))
         result["favorite"] = recipe_id in store.list_favorites(account.id)
@@ -328,9 +363,13 @@ def create_product_router(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         title = "今日膳食" if payload.days == 1 else f"未来 {payload.days} 天膳食计划"
+        constraints = {"query": payload.query}
+        if scenario:
+            constraints["scenario"] = {key: scenario.get(key) for key in ("code", "name", "focus", "avoid")}
+            constraints["scenario_filter"] = generated.get("scenario_filter")
         result = store.save_plan(
             account.id, payload.start_date, payload.days, title,
-            {"query": payload.query}, generated["meals"],
+            constraints, generated["meals"],
         )
         result.update({key: generated[key] for key in ("daily_balance", "multi_day_balance", "strategy")})
         result["scenario"] = ({key: scenario.get(key) for key in ("code", "name", "focus", "avoid")}
@@ -351,6 +390,7 @@ def create_product_router(
         result = store.get_plan(account.id, plan_id)
         if result is None:
             raise HTTPException(404, "膳食计划不存在")
+        planner.annotate_meals(result["meals"], (result.get("constraints") or {}).get("query") or "")
         return result
 
     @router.delete("/plans/{plan_id}")
@@ -382,13 +422,18 @@ def create_product_router(
         if existing is None:
             raise HTTPException(404, "膳食计划不存在")
         query = str((existing.get("constraints") or {}).get("query") or "家常营养均衡")
+        constraints = dict(existing.get("constraints") or {})
+        exclude_terms, exclude_tags = scenario_exclusions(constraints.get("scenario"))
         generated = planner.generate(
             account_profile(account), store.list_fridge(account.id), query,
             int(existing["days"]), date.fromisoformat(existing["start_date"]),
+            exclude_terms=exclude_terms or None, exclude_tags=exclude_tags or None,
         )
+        if constraints.get("scenario"):
+            constraints["scenario_filter"] = generated.get("scenario_filter")
         return store.save_plan(
             account.id, date.fromisoformat(existing["start_date"]), int(existing["days"]),
-            f"{existing['title']}（重新生成）", {"query": query}, generated["meals"],
+            f"{existing['title']}（重新生成）", constraints, generated["meals"],
         )
 
     @router.post("/plans/{plan_id}/meals/{meal_id}/replace")
@@ -400,9 +445,11 @@ def create_product_router(
         target = next((meal for meal in existing["meals"] if meal["id"] == meal_id), None)
         if target is None:
             raise HTTPException(404, "这一餐不存在")
+        exclude_terms, exclude_tags = scenario_exclusions((existing.get("constraints") or {}).get("scenario"))
         generated = planner.generate(
             account_profile(account), store.list_fridge(account.id),
             f"{payload.query} {target['meal_type']}", 1, date.fromisoformat(target["date"]),
+            exclude_terms=exclude_terms or None, exclude_tags=exclude_tags or None,
         )
         replacement = next(meal for meal in generated["meals"] if meal["meal_type"] == target["meal_type"])
         result = store.replace_plan_meal(account.id, plan_id, meal_id, replacement)
@@ -420,7 +467,7 @@ def create_product_router(
                 raise HTTPException(404, "膳食计划不存在")
             recipe_ids.extend(recipe_id for meal in plan["meals"] for recipe_id in meal["recipe_ids"])
         recipe_ids = list(dict.fromkeys(recipe_ids))
-        if not recipe_ids:
+        if not recipe_ids and not payload.manual:
             raise HTTPException(400, "请选择菜谱或膳食计划")
         items = shopping_service.from_recipe_ids(recipe_ids, store.list_fridge(account.id))
         return store.create_shopping_list(account.id, payload.title, items, payload.plan_id)
@@ -428,6 +475,13 @@ def create_product_router(
     @router.get("/shopping-list")
     def shopping_lists(account: Annotated[UserAccount, Depends(current_account)]) -> list[dict[str, Any]]:
         return store.list_shopping_lists(account.id)
+
+    @router.post("/shopping-list/{list_id}/stock")
+    def stock_purchases(list_id: str, account: Annotated[UserAccount, Depends(current_account)]) -> dict[str, Any]:
+        count = store.stock_purchases(account.id, list_id)
+        if count is None:
+            raise HTTPException(404, "购物清单不存在")
+        return {"stocked": count}
 
     @router.get("/shopping-list/{list_id}")
     def shopping_list(list_id: str, account: Annotated[UserAccount, Depends(current_account)]) -> dict[str, Any]:
@@ -481,20 +535,24 @@ def create_product_router(
             recipe = repository.get(item["recipe_id"])
             if recipe is not None:
                 popular.append({"name": recipe.name, "count": item["count"], "recipe_id": recipe.recipe_id})
-        health_needs = Counter(
-            str(goal) for profile_id in profiles for goal in merged_profile(profile_id).get("健康需求", [])
-        )
-        try:
-            graph_status = knowledge_graph.status()
-        except RuntimeError:
-            graph_status = {"connected": False, "nodes": None}
+        extensions = store.list_recipe_extensions()
+        time_bands = dict.fromkeys(("15 分钟以内", "16–30 分钟", "31–60 分钟", "60 分钟以上"), 0)
+        for recipe in repository.recipes:
+            minutes = extensions.get(recipe.recipe_id, {}).get("total_time") or recipe.estimated_cooking_time
+            if minutes <= 15:
+                band = "15 分钟以内"
+            elif minutes <= 30:
+                band = "16–30 分钟"
+            elif minutes <= 60:
+                band = "31–60 分钟"
+            else:
+                band = "60 分钟以上"
+            time_bands[band] += 1
         return {
             **stats,
             "recipes_total": len(repository.recipes),
-            "knowledge_graph_nodes": graph_status.get("nodes"),
-            "knowledge_graph_connected": bool(graph_status.get("connected")),
             "system_health": "正常" if repository.recipes else "需要检查",
-            "health_need_distribution": [{"name": key, "value": value} for key, value in health_needs.most_common()],
+            "recipe_time_distribution": [{"name": name, "value": count} for name, count in time_bands.items()],
             "popular_recipes": popular,
         }
 
@@ -509,58 +567,33 @@ def create_product_router(
                           account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
         if payload.role not in {"USER", "ADMIN"}:
             raise HTTPException(400, "角色必须是 USER 或 ADMIN")
-        if payload.profile_id and payload.profile_id not in profiles:
-            raise HTTPException(400, "关联的健康档案不存在")
         try:
-            result = store.create_account(payload.username, payload.password, payload.role, payload.profile_id)
+            result = store.create_account(payload.username, payload.password, payload.role)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         store.log_admin_action(account.id, "CREATE_USER", "user", result["id"], {"role": payload.role})
-        return result
+        return store.admin_account_view(result)
 
     @router.patch("/admin/users/{account_id}")
     def admin_update_user(account_id: str, payload: UserPatch,
                           account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
         values = payload.model_dump(exclude_unset=True)
-        if values.get("role") not in {None, "USER", "ADMIN"}:
-            raise HTTPException(400, "角色必须是 USER 或 ADMIN")
-        if values.get("status") not in {None, "ACTIVE", "DISABLED"}:
-            raise HTTPException(400, "状态必须是 ACTIVE 或 DISABLED")
         result = store.update_account(account_id, values)
         if result is None:
             raise HTTPException(404, "用户不存在")
         store.log_admin_action(account.id, "UPDATE_USER", "user", account_id, values)
-        return result
+        return store.admin_account_view(result)
 
     @router.post("/admin/users/{account_id}/reset-password")
     def admin_reset_password(account_id: str, payload: PasswordResetRequest,
                              account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        if not store.reset_password(account_id, payload.new_password):
-            raise HTTPException(404, "用户不存在")
+        try:
+            if not store.reset_admin_password(account_id, payload.new_password):
+                raise HTTPException(404, "用户不存在")
+        except PermissionError as exc:
+            raise HTTPException(403, "家庭用户只能自行修改密码") from exc
         store.log_admin_action(account.id, "RESET_USER_PASSWORD", "user", account_id)
         return {"success": True, "message": "密码已重置，原会话已经失效"}
-
-    @router.get("/admin/profiles")
-    def admin_profiles(account: Annotated[UserAccount, Depends(require_admin)],
-                       q: str = "") -> list[dict[str, Any]]:
-        _ = account
-        values = [merged_profile(profile_id) for profile_id in profiles]
-        return [profile for profile in values if not q or q in str(profile)]
-
-    @router.patch("/admin/profiles/{profile_id}")
-    def admin_update_profile(profile_id: str, payload: ProfilePatch,
-                             account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        if profile_id not in profiles:
-            raise HTTPException(404, "健康档案不存在")
-        result = store.save_profile_override(profile_id, payload.data, account.id)
-        store.log_admin_action(account.id, "UPDATE_PROFILE", "profile", profile_id, {"fields": list(result)})
-        merged = merged_profile(profile_id)
-        if knowledge_graph.configured:
-            try:
-                knowledge_graph.sync_profile(merged)
-            except (KnowledgeGraphUnavailable, RuntimeError):
-                pass
-        return merged
 
     @router.get("/admin/recipes")
     def admin_recipes(account: Annotated[UserAccount, Depends(require_admin)], q: str = "", review_status: str = "",
@@ -598,14 +631,10 @@ def create_product_router(
                 raise HTTPException(400, "外部图片必须使用 HTTPS，且域名需在服务器白名单中")
         result = store.save_recipe_extension(recipe_id, values)
         if "active" in values:
-            targets = [recommender]
-            if group_recommender is not None:
-                targets.append(group_recommender.single)
-            for target in targets:
-                if values["active"]:
-                    target.disabled_recipe_ids.discard(recipe_id)
-                else:
-                    target.disabled_recipe_ids.add(recipe_id)
+            if values["active"]:
+                recommender.disabled_recipe_ids.discard(recipe_id)
+            else:
+                recommender.disabled_recipe_ids.add(recipe_id)
         store.log_admin_action(account.id, "UPDATE_RECIPE_EXTENSION", "recipe", recipe_id, {"fields": list(values)})
         return {**presenter.present(recipe), "extension": result}
 
@@ -655,16 +684,8 @@ def create_product_router(
     @router.post("/admin/vector-index/refresh")
     def admin_refresh_vector(account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
         recommender.retriever = type(recommender.retriever)(repository)
-        if group_recommender is not None:
-            group_recommender.single.retriever = type(group_recommender.single.retriever)(repository)
         store.log_admin_action(account.id, "REFRESH_VECTOR_INDEX", "vector_index")
         return {"status": "ready", "documents": len(repository.recipes)}
-
-    @router.post("/admin/knowledge-graph/sync")
-    def admin_sync_graph(account: Annotated[UserAccount, Depends(require_admin)]) -> dict[str, Any]:
-        result = knowledge_graph.sync()
-        store.log_admin_action(account.id, "SYNC_NEO4J", "knowledge_graph", detail={"recipes": len(repository.recipes)})
-        return result
 
     @router.get("/admin/logs")
     def admin_logs(account: Annotated[UserAccount, Depends(require_admin)], offset: int = 0,

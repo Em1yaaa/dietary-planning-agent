@@ -3,7 +3,9 @@ param(
     [int]$FrontendPort = 5173,
     [string]$Neo4jHome = "",
     [int]$Neo4jTimeoutSeconds = 90,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [string]$ReloadModel = "",
+    [string]$ModelPlatform = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +46,13 @@ function Test-TcpPort {
         [int]$TimeoutMilliseconds = 800
     )
 
+    # Neo4j may listen only on IPv4 while localhost resolves to IPv6 first.
+    if ($ComputerName -eq "localhost") {
+        if (Test-TcpPort -ComputerName "127.0.0.1" -PortNumber $PortNumber -TimeoutMilliseconds $TimeoutMilliseconds) {
+            return $true
+        }
+        $ComputerName = "::1"
+    }
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $connection = $client.BeginConnect($ComputerName, $PortNumber, $null, $null)
@@ -104,14 +113,76 @@ function Get-Neo4jService {
         Select-Object -First 1
 }
 
+function Resolve-ProjectPathCandidate {
+    param([string]$CandidatePath)
+
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $null }
+    $trimmed = $CandidatePath.Trim().Trim('"').Trim("'")
+    if ([string]::IsNullOrWhiteSpace($trimmed)) { return $null }
+
+    $pathsToTry = New-Object System.Collections.Generic.List[string]
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        $pathsToTry.Add($trimmed)
+        if ($trimmed -match '[\\/]\.runtime[\\/]tools[\\/](.+)$') {
+            $pathsToTry.Add([System.IO.Path]::Combine($runtimeDirectory, "tools", $Matches[1]))
+        }
+    } else {
+        $pathsToTry.Add([System.IO.Path]::Combine($projectRoot, $trimmed))
+    }
+
+    foreach ($candidate in ($pathsToTry | Select-Object -Unique)) {
+        try {
+            if (Test-Path -LiteralPath $candidate) {
+                return (Resolve-Path -LiteralPath $candidate).Path
+            }
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
+function Get-BundledToolDirectories {
+    param([string]$Pattern)
+
+    $toolsDirectory = Join-Path $runtimeDirectory "tools"
+    if (-not (Test-Path -LiteralPath $toolsDirectory)) { return @() }
+    return @(Get-ChildItem -LiteralPath $toolsDirectory -Directory -Filter $Pattern -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -ExpandProperty FullName)
+}
+
+function Get-JavaHomePath {
+    $configuredJavaHome = Resolve-ProjectPathCandidate -CandidatePath (Get-DotEnvValue -Name "JAVA_HOME")
+    if ($configuredJavaHome) { return $configuredJavaHome }
+
+    foreach ($bundledJdk in (Get-BundledToolDirectories -Pattern "jdk*")) {
+        $javaExe = [System.IO.Path]::Combine($bundledJdk, "bin", "java.exe")
+        if (Test-Path -LiteralPath $javaExe) { return $bundledJdk }
+    }
+
+    $envJavaHome = Resolve-ProjectPathCandidate -CandidatePath $env:JAVA_HOME
+    if ($envJavaHome) { return $envJavaHome }
+    return $null
+}
+
 function Get-Neo4jCommandPath {
     $candidatePaths = New-Object System.Collections.Generic.List[string]
+    $candidateHomes = New-Object System.Collections.Generic.List[string]
 
-    $configuredNeo4jHome = Get-DotEnvValue -Name "NEO4J_HOME"
-    foreach ($homePath in @($Neo4jHome, $env:NEO4J_HOME, $configuredNeo4jHome)) {
-        if ([string]::IsNullOrWhiteSpace($homePath)) { continue }
-        $candidatePaths.Add((Join-Path $homePath "bin\neo4j.ps1"))
-        $candidatePaths.Add((Join-Path $homePath "bin\neo4j.bat"))
+    foreach ($rawHome in @($Neo4jHome, (Get-DotEnvValue -Name "NEO4J_HOME"))) {
+        $resolvedHome = Resolve-ProjectPathCandidate -CandidatePath $rawHome
+        if ($resolvedHome) { $candidateHomes.Add($resolvedHome) }
+    }
+    foreach ($bundledNeo4j in (Get-BundledToolDirectories -Pattern "neo4j*")) {
+        $candidateHomes.Add($bundledNeo4j)
+    }
+    $envNeo4jHome = Resolve-ProjectPathCandidate -CandidatePath $env:NEO4J_HOME
+    if ($envNeo4jHome) { $candidateHomes.Add($envNeo4jHome) }
+
+    foreach ($homePath in ($candidateHomes | Select-Object -Unique)) {
+        $candidatePaths.Add([System.IO.Path]::Combine($homePath, "bin", "neo4j.ps1"))
+        $candidatePaths.Add([System.IO.Path]::Combine($homePath, "bin", "neo4j.bat"))
     }
 
     $pathCommand = Get-Command neo4j -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -119,16 +190,20 @@ function Get-Neo4jCommandPath {
         $candidatePaths.Add($pathCommand.Path)
     }
 
-    $programFilesNeo4j = Join-Path $env:ProgramFiles "Neo4j"
-    if (Test-Path -LiteralPath $programFilesNeo4j) {
-        Get-ChildItem -LiteralPath $programFilesNeo4j -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $candidatePaths.Add((Join-Path $_.FullName "bin\neo4j.ps1"))
-            $candidatePaths.Add((Join-Path $_.FullName "bin\neo4j.bat"))
+    if ($env:ProgramFiles) {
+        $programFilesNeo4j = [System.IO.Path]::Combine($env:ProgramFiles, "Neo4j")
+        if (Test-Path -LiteralPath $programFilesNeo4j) {
+            Get-ChildItem -LiteralPath $programFilesNeo4j -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidatePaths.Add([System.IO.Path]::Combine($_.FullName, "bin", "neo4j.ps1"))
+                $candidatePaths.Add([System.IO.Path]::Combine($_.FullName, "bin", "neo4j.bat"))
+            }
         }
     }
 
     return $candidatePaths |
-        Where-Object { Test-Path -LiteralPath $_ } |
+        Where-Object {
+            try { Test-Path -LiteralPath $_ } catch { $false }
+        } |
         Select-Object -Unique -First 1
 }
 
@@ -209,6 +284,27 @@ function Stop-OwnedNeo4j {
 }
 
 Set-Location $projectRoot
+if ($ReloadModel) {
+    if (-not (Test-Path -LiteralPath $stateFile)) {
+        Write-Host "Preset saved. It takes effect on the next project start."
+        return
+    }
+    $owned = Get-Content -Raw -Encoding UTF8 -LiteralPath $stateFile | ConvertFrom-Json
+    if ($owned.projectRoot -ne $projectRoot) {
+        Write-Host "Preset saved for this copy of the project."
+        return
+    }
+    $BackendPort = [int]$owned.backendPort
+    $FrontendPort = [int]$owned.frontendPort
+    $listener = Get-ListenerProcessId -PortNumber $BackendPort
+    if (-not $listener) {
+        Write-Host "Backend is stopped. Preset saved for the next start."
+        return
+    }
+    if ($listener -ne $owned.backendProcessId) {
+        throw "Backend ownership changed. Use the project launcher to restart the backend."
+    }
+}
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 
 if (-not (Test-Path -LiteralPath (Join-Path $projectRoot ".env")) -and
@@ -280,14 +376,14 @@ $frontendListenerProcessId = Get-ListenerProcessId -PortNumber $FrontendPort
 $backendReady = Test-BackendReady
 $frontendReady = Test-FrontendReady
 
-if ($backendListenerProcessId -and -not $backendReady) {
+if ($backendListenerProcessId -and ($ReloadModel -or -not $backendReady)) {
     $backendProcessInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $backendListenerProcessId" -ErrorAction SilentlyContinue
     $backendCommandLine = if ($backendProcessInfo) { [string]$backendProcessInfo.CommandLine } else { "" }
     $recordedBackendMatches = $previousState -and $previousState.backendProcessId -and
         ([int]$previousState.backendProcessId -eq $backendListenerProcessId) -and
         $backendCommandLine.Contains("app.api:app")
     if ($recordedBackendMatches) {
-        Write-Host "The launcher found an older project backend; restarting it for the current API release..." -ForegroundColor DarkYellow
+        Write-Host "Restarting the project backend..." -ForegroundColor DarkYellow
         Stop-Process -Id $backendListenerProcessId -Force -ErrorAction SilentlyContinue
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             if (-not (Get-ListenerProcessId -PortNumber $BackendPort)) { break }
@@ -345,6 +441,39 @@ try {
             if (-not $neo4jCommandPath) {
                 throw "Neo4j is not running and its launcher was not found. Set NEO4J_HOME, add Neo4j\bin to PATH, or install Neo4j as a Windows service."
             }
+            $resolvedNeo4jHome = Split-Path -Parent (Split-Path -Parent $neo4jCommandPath)
+            if ($resolvedNeo4jHome -and (Test-Path -LiteralPath $resolvedNeo4jHome)) {
+                $env:NEO4J_HOME = $resolvedNeo4jHome
+            }
+            $projectJavaHome = Get-JavaHomePath
+            if ($projectJavaHome) {
+                $env:JAVA_HOME = $projectJavaHome
+                $javaBin = [System.IO.Path]::Combine($projectJavaHome, "bin")
+                if ((Test-Path -LiteralPath $javaBin) -and -not ($env:PATH -like "$javaBin;*")) {
+                    $env:PATH = "$javaBin;$env:PATH"
+                }
+            }
+            $powershellExecutable = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+            if ($resolvedNeo4jHome) {
+                $neo4jSystemDb = [System.IO.Path]::Combine($resolvedNeo4jHome, "data", "databases", "system")
+                $configuredNeo4jPassword = Get-DotEnvValue -Name "NEO4J_PASSWORD"
+                if (-not (Test-Path -LiteralPath $neo4jSystemDb) -and -not [string]::IsNullOrWhiteSpace($configuredNeo4jPassword)) {
+                    $neo4jAdminPath = @(
+                        [System.IO.Path]::Combine($resolvedNeo4jHome, "bin", "neo4j-admin.ps1"),
+                        [System.IO.Path]::Combine($resolvedNeo4jHome, "bin", "neo4j-admin.bat")
+                    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+                    if ($neo4jAdminPath) {
+                        Write-Host "Initializing Neo4j initial password from project configuration..." -ForegroundColor DarkCyan
+                        $savedErrorPref = $ErrorActionPreference
+                        $ErrorActionPreference = "Continue"
+                        try {
+                            & $neo4jAdminPath dbms set-initial-password $configuredNeo4jPassword 2>&1 | Out-Null
+                        } finally {
+                            $ErrorActionPreference = $savedErrorPref
+                        }
+                    }
+                }
+            }
             Write-Host "Starting Neo4j database..." -ForegroundColor Cyan
             if ($env:OS -eq "Windows_NT") {
                 if (-not (Test-Path -LiteralPath $neo4jConsoleScript)) {
@@ -353,7 +482,7 @@ try {
                 Write-Host "Using background console mode for the Neo4j ZIP installation." -ForegroundColor DarkCyan
                 $neo4jArguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$neo4jConsoleScript`" -CommandPath `"$neo4jCommandPath`""
                 $neo4jStartOptions = @{
-                    FilePath = "powershell.exe"
+                    FilePath = $powershellExecutable
                     ArgumentList = $neo4jArguments
                     WorkingDirectory = $projectRoot
                     WindowStyle = "Hidden"
@@ -378,12 +507,18 @@ try {
         do {
             $neo4jReady = Test-TcpPort -ComputerName $neo4jEndpoint.Host -PortNumber $neo4jEndpoint.Port
             if ($neo4jReady) { break }
+            if ($neo4jConsoleLauncher -and $neo4jConsoleLauncher.HasExited) {
+                break
+            }
             Start-Sleep -Milliseconds 750
         } while ([DateTime]::UtcNow -lt $neo4jDeadline)
     }
     if (-not $neo4jReady) {
         if ($neo4jStartedHere) {
             Stop-OwnedNeo4j -Mode $neo4jMode -CommandPath $neo4jCommandPath -ServiceName $neo4jServiceName -ConsoleLauncherProcessId $neo4jConsoleLauncherProcessId -DatabaseProcessId $neo4jDatabaseProcessId
+        }
+        if ($neo4jConsoleLauncher -and $neo4jConsoleLauncher.HasExited) {
+            throw "Neo4j exited prematurely with code $($neo4jConsoleLauncher.ExitCode). Check .runtime\logs\neo4j-$runStamp.log and neo4j-$runStamp.error.log."
         }
         throw "Neo4j did not become ready at $($neo4jEndpoint.Host):$($neo4jEndpoint.Port) within $Neo4jTimeoutSeconds seconds."
     }
@@ -392,11 +527,12 @@ try {
         $neo4jDatabaseProcessId = Get-ListenerProcessId -PortNumber $neo4jEndpoint.Port
     }
 
+    $powershellExecutable = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     if (-not $backendReady) {
         Write-Host "Starting backend service..." -ForegroundColor Cyan
         $backendArguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$backendScript`" -Port $BackendPort"
         $backendStartOptions = @{
-            FilePath = "powershell.exe"
+            FilePath = $powershellExecutable
             ArgumentList = $backendArguments
             WorkingDirectory = $projectRoot
             WindowStyle = "Hidden"
@@ -414,7 +550,7 @@ try {
         Write-Host "Starting frontend service..." -ForegroundColor Cyan
         $frontendArguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$frontendScript`" -ListenAddress 0.0.0.0 -Port $FrontendPort -BackendPort $BackendPort"
         $frontendStartOptions = @{
-            FilePath = "powershell.exe"
+            FilePath = $powershellExecutable
             ArgumentList = $frontendArguments
             WorkingDirectory = $projectRoot
             WindowStyle = "Hidden"
@@ -458,7 +594,9 @@ try {
         backendProcessId = $backendListenerProcessId
         frontendProcessId = $frontendListenerProcessId
         backendLauncherProcessId = if ($backendLauncher) { $backendLauncher.Id } else { $null }
-        frontendLauncherProcessId = if ($frontendLauncher) { $frontendLauncher.Id } else { $null }
+        frontendLauncherProcessId = if ($frontendLauncher) { $frontendLauncher.Id } elseif (
+            $previousState -and $previousState.frontendProcessId -eq $frontendListenerProcessId
+        ) { $previousState.frontendLauncherProcessId } else { $null }
         neo4j = [ordered]@{
             uri = $neo4jEndpoint.Uri
             host = $neo4jEndpoint.Host
@@ -472,6 +610,15 @@ try {
         }
     }
     $serviceState | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+
+    if ($ReloadModel) {
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$BackendPort/health" -TimeoutSec 5
+        if (-not $health.llm_configured -or $health.llm_intent_model -ne $ReloadModel -or
+            $health.llm_platform -ne $ModelPlatform) {
+            throw "The running backend did not load the selected model. Check the local model configuration."
+        }
+        Write-Host "Active text model: $ModelPlatform / $ReloadModel" -ForegroundColor Green
+    }
 
     Write-Host ""
     Write-Host "Fotile Dietary Planning System is running." -ForegroundColor Green

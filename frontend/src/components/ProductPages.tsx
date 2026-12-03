@@ -1,14 +1,18 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import "../admin.css";
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  BookOpen,
   Building2,
   CalendarDays,
   Check,
   ChefHat,
+  ChevronDown,
+  ChevronRight,
   CircleUserRound,
   Clock3,
   Download,
@@ -20,8 +24,8 @@ import {
   ListChecks,
   LoaderCircle,
   LockKeyhole,
+  MessageSquarePlus,
   Network,
-  PackageCheck,
   Pencil,
   Plus,
   Printer,
@@ -33,16 +37,24 @@ import {
   ShoppingBasket,
   Trash2,
   Target,
-  Upload,
   UsersRound,
   UserRoundCheck,
   X,
 } from "lucide-react";
-import { Account, api, clearSession, login, Session } from "../services/api";
+import { Account, api, clearSession, login, planningTurn, Session } from "../services/api";
 import { createId } from "../utils/id";
+import { DishRequirements } from "./DishRequirements";
+import { MealIntake } from "./MealIntake";
+
+import { MemberBreakdown, MemberScoreCard, type HealthScoreDay, memberType } from "./FamilyScores";
 
 type Go = (page: string) => void;
 type MenuItem = Record<string, any>;
+
+const recipePlaceholder = "/assets/images/recipes/recipe-placeholder.svg";
+function showRecipePlaceholder(event: React.SyntheticEvent<HTMLImageElement>) {
+  if (event.currentTarget.getAttribute("src") !== recipePlaceholder) event.currentTarget.src = recipePlaceholder;
+}
 
 const fileToBase64 = (file: File) =>
   new Promise<string>((resolve, reject) => {
@@ -77,6 +89,11 @@ export function LoginScreen({
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  function fillAccount(name: string, presetPassword: string) {
+    setUsername(name);
+    setPassword(presetPassword);
+    setError("");
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     setLoading(true);
@@ -103,6 +120,10 @@ export function LoginScreen({
         <h1>欢迎回来</h1>
         <p>登录后，根据你的健康档案、冰箱食材和时间安排每一餐。</p>
         <form onSubmit={submit}>
+          <div className="login-presets" role="group" aria-label="快捷填入账号和密码">
+            <button type="button" disabled={loading} onClick={() => fillAccount("user01", "demo-user-password")}><UsersRound aria-hidden="true"/>填入用户账号</button>
+            <button type="button" disabled={loading} onClick={() => fillAccount("admin", "demo-admin-password")}><ShieldCheck aria-hidden="true"/>填入管理员账号</button>
+          </div>
           <label>
             <span>账号</span>
             <input
@@ -142,13 +163,23 @@ export function LoginScreen({
   );
 }
 
-export function UserHome({ account, go }: { account: Account; go: Go }) {
-  const [data, setData] = useState<Record<string, any> | null>(null);
+function useUserResource<T>(path: string, revision = 0) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    api("/api/v1/me/home")
-      .then(setData)
-      .catch(() => setData(null));
-  }, []);
+    let active = true;
+    setError("");
+    api<T>(path)
+      .then(value => { if (active) setData(value); })
+      .catch(reason => { if (active) setError(reason instanceof Error ? reason.message : "数据加载失败"); });
+    return () => { active = false; };
+  }, [path, revision, attempt]);
+  return { data, error, reload: () => setAttempt(n => n + 1) };
+}
+
+export function UserHome({ account, go, openPlan }: { account: Account; go: Go; openPlan:(id:string)=>void }) {
+  const { data, error, reload } = useUserResource<Record<string, any>>("/api/v1/me/home");
   const summary = data?.profile_summary || {};
   return (
     <div className="product-page">
@@ -161,57 +192,33 @@ export function UserHome({ account, go }: { account: Account; go: Go }) {
           </span>
         </div>
         <div className="home-wellness">
-          <ChefHat />
+          <img
+            className="home-wellness-avatar"
+            src="/assets/shanbao/shanbao-head.png"
+            alt="膳宝头像"
+          />
           <b>安心吃好每一餐</b>
         </div>
       </header>
-      <section className="quick-plan-grid">
-        <button onClick={() => go("健康概览")}>
-          <Activity />
-          <span><b>查看健康概览</b><small>看今天的安排与真实饮食结构</small></span>
-          <ArrowRight />
-        </button>
-        <button onClick={() => go("单人规划")}>
-          <ChefHat />
-          <span>
-            <b>安排今晚晚餐</b>
-            <small>边聊边调整，保留合适的菜</small>
-          </span>
-          <ArrowRight />
-        </button>
-        <button onClick={() => go("家庭食材")}>
-          <Refrigerator />
-          <span>
-            <b>看看冰箱能做什么</b>
-            <small>
-              {data ? `已记录 ${data.fridge_count} 种食材` : "盘点现有食材"}
-            </small>
-          </span>
-          <ArrowRight />
-        </button>
-        <button onClick={() => go("膳食计划")}>
-          <CalendarDays />
-          <span>
-            <b>规划未来几天</b>
-            <small>可切换三日或七日计划</small>
-          </span>
-          <ArrowRight />
-        </button>
-        <button onClick={() => go("家庭健康")}>
-          <UsersRound />
-          <span>
-            <b>管理家庭健康与共餐</b>
-            <small>协调成员健康差异和整桌搭配</small>
-          </span>
-          <ArrowRight />
-        </button>
-        <button onClick={() => go("营养报告")}>
-          <FileText />
-          <span><b>生成健康营养报告</b><small>个人与团体两条完整流程</small></span>
-          <ArrowRight />
-        </button>
+      <section className="quick-plan-grid home-shortcuts" aria-label="常用功能">
+        {[
+          { page: "健康概览", icon: Activity, title: "查看健康概览", hint: "查看今天的安排与饮食结构", tone: "jade" },
+          { page: "单人规划", icon: ChefHat, title: "安排今晚晚餐", hint: "边聊边调整今晚的菜单", tone: "amber" },
+          { page: "家庭食材", icon: Refrigerator, title: "看看冰箱能做什么", hint: data ? `已记录 ${data.fridge_count} 种食材` : "盘点家里现有的食材", tone: "sage" },
+          { page: "膳食计划", icon: CalendarDays, title: "规划未来几天", hint: "安排未来三天或七天的三餐", tone: "slate" },
+          { page: "家庭健康", icon: UsersRound, title: "管理家庭健康与共餐", hint: "查看家人档案与共餐安排", tone: "sage" },
+          { page: "营养报告", icon: FileText, title: "生成健康营养报告", hint: "汇总个人或全家的营养情况", tone: "slate" },
+          { page: "我的厨房", icon: CookingPot, title: "智能厨电", hint: "管理家中设备，查看菜谱适配建议", tone: "amber" },
+          { page: "菜谱库", icon: BookOpen, title: "菜谱知识库", hint: "按菜名或食材查找做法与收藏", tone: "jade" },
+        ].map(({ page, icon: Icon, title, hint, tone }) => (
+          <button type="button" key={page} className={`shortcut-${tone}`} onClick={() => go(page)}>
+            <span className="shortcut-icon"><Icon aria-hidden="true" /></span>
+            <ArrowRight className="shortcut-arrow" aria-hidden="true" />
+            <span className="shortcut-copy"><b>{title}</b><small>{hint}</small></span>
+          </button>
+        ))}
       </section>
-      <div className="home-columns">
+      {error ? <LoadError message={error} retry={reload}/> : !data ? <Loading text="正在读取健康档案和最近方案"/> : <div className="home-columns">
         <article className="product-card health-summary">
           <div className="card-title">
             <div>
@@ -249,7 +256,7 @@ export function UserHome({ account, go }: { account: Account; go: Go }) {
           </div>
           {data?.recent_plans?.length ? (
             data.recent_plans.map((plan: any) => (
-              <div className="recent-plan" key={plan.id}>
+              <button onClick={()=>openPlan(plan.id)} className="recent-plan" key={plan.id}>
                 <CalendarDays />
                 <span>
                   <b>{plan.title}</b>
@@ -257,13 +264,13 @@ export function UserHome({ account, go }: { account: Account; go: Go }) {
                     {plan.start_date} · {plan.days} 天
                   </small>
                 </span>
-              </div>
+              <ArrowRight/></button>
             ))
           ) : (
             <Empty text="还没有保存的膳食方案" />
           )}
         </article>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -279,30 +286,29 @@ function Empty({ text }: { text: string }) {
 }
 function Loading({ text = "正在准备" }: { text?: string }) {
   return (
-    <div className="product-loading">
+    <div className="product-loading" role="status">
       <LoaderCircle className="spin" />
       <span>{text}</span>
     </div>
   );
 }
 
+function LoadError({ message, retry }: { message: string; retry: () => void }) {
+  return <div className="user-load-error">
+    <span role="alert">{message}</span>
+    <button type="button" className="outline-action" onClick={retry}>重新加载</button>
+  </div>;
+}
+
 export function FridgePage() {
-  const [items, setItems] = useState<any[]>([]),
-    [loading, setLoading] = useState(true);
+  const { data: items, error, reload } = useUserResource<any[]>("/api/v1/fridge");
+  const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
+  const ingredientInput = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(""),
     [quantity, setQuantity] = useState(""),
     [unit, setUnit] = useState(""),
     [expire, setExpire] = useState("");
   const [editing, setEditing] = useState("");
-  const load = () => {
-    setLoading(true);
-    api<any[]>("/api/v1/fridge")
-      .then(setItems)
-      .finally(() => setLoading(false));
-  };
-  useEffect(() => {
-    void load();
-  }, []);
   const clearForm = () => {
     setName("");
     setQuantity("");
@@ -312,18 +318,24 @@ export function FridgePage() {
   };
   const add = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (busy || !name.trim()) return;
+    setBusy(true);
+    setMessage("");
     const body = JSON.stringify({
-      ingredient_name: name,
+      ingredient_name: name.trim(),
       quantity: quantity ? Number(quantity) : null,
       unit: unit || null,
       expire_date: expire || null,
     });
-    await api(editing ? `/api/v1/fridge/${editing}` : "/api/v1/fridge", {
-      method: editing ? "PATCH" : "POST",
-      body,
-    });
-    clearForm();
-    load();
+    try {
+      await api(editing ? `/api/v1/fridge/${editing}` : "/api/v1/fridge", {
+        method: editing ? "PATCH" : "POST", body,
+      });
+      setMessage(editing ? "食材信息已更新" : "食材已放入冰箱");
+      clearForm();
+      reload();
+    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "食材保存失败"); }
+    finally { setBusy(false); }
   };
   const edit = (item: any) => {
     setEditing(item.id);
@@ -331,10 +343,19 @@ export function FridgePage() {
     setQuantity(item.quantity == null ? "" : String(item.quantity));
     setUnit(item.unit || "");
     setExpire(item.expire_date || "");
+    ingredientInput.current?.focus();
   };
   const remove = async (id: string) => {
-    await api(`/api/v1/fridge/${id}`, { method: "DELETE" });
-    load();
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      await api(`/api/v1/fridge/${id}`, { method: "DELETE" });
+      if (editing === id) clearForm();
+      setMessage("食材已移除");
+      reload();
+    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "食材移除失败"); }
+    finally { setBusy(false); }
   };
   return (
     <div className="product-page">
@@ -346,6 +367,7 @@ export function FridgePage() {
         <label>
           <span>食材</span>
           <input
+            ref={ingredientInput}
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="例如：番茄"
@@ -356,6 +378,7 @@ export function FridgePage() {
           <input
             type="number"
             min="0"
+            step="any"
             value={quantity}
             onChange={(e) => setQuantity(e.target.value)}
             placeholder="可不填"
@@ -377,17 +400,18 @@ export function FridgePage() {
             onChange={(e) => setExpire(e.target.value)}
           />
         </label>
-        <button disabled={!name.trim()}>
+        <button disabled={busy || !name.trim()}>
           {editing ? <Pencil /> : <Plus />}
           {editing ? "保存修改" : "放入冰箱"}
         </button>
         {editing && (
-          <button className="fridge-cancel" type="button" onClick={clearForm}>
+          <button className="fridge-cancel" type="button" onClick={clearForm} disabled={busy}>
             取消
           </button>
         )}
       </form>
-      {loading ? (
+      {message && <p className="gentle-message" role="status">{message}</p>}
+      {error ? <LoadError message={error} retry={reload}/> : !items ? (
         <Loading text="正在打开冰箱" />
       ) : items.length ? (
         <div className="fridge-grid">
@@ -397,7 +421,7 @@ export function FridgePage() {
               <div>
                 <h3>{item.ingredient_name}</h3>
                 <p>
-                  {item.quantity
+                  {item.quantity != null
                     ? `${item.quantity}${item.unit || ""}`
                     : "数量未记录"}
                 </p>
@@ -409,12 +433,14 @@ export function FridgePage() {
               </div>
               <div className="item-actions">
                 <button
+                  disabled={busy}
                   onClick={() => edit(item)}
                   aria-label={`编辑${item.ingredient_name}`}
                 >
                   <Pencil />
                 </button>
                 <button
+                  disabled={busy}
                   onClick={() => remove(item.id)}
                   aria-label={`删除${item.ingredient_name}`}
                 >
@@ -507,10 +533,22 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
     [report, setReport] = useState<any>(null),
     [meal, setMeal] = useState<any>(null),
     [initializing, setInitializing] = useState(true),
+    [initialError, setInitialError] = useState(""),
+    [attempt, setAttempt] = useState(0),
     [conversationId, setConversationId] = useState(createId),
     [conversationMessages, setConversationMessages] = useState<any[]>([]),
     [loading, setLoading] = useState(""),
     [message, setMessage] = useState("");
+  const mealGeneration = useRef(0);
+  useEffect(() => {
+    const changeModel = () => {
+      mealGeneration.current++;
+      setConversationId(createId()); setConversationMessages([]); setMeal(null);
+      setLoading(value => value === "meal" ? "" : value);
+    };
+    window.addEventListener("dietary-model-changed", changeModel);
+    return () => window.removeEventListener("dietary-model-changed", changeModel);
+  }, []);
   const [householdName, setHouseholdName] = useState("我的家庭"),
     [memberName, setMemberName] = useState(""),
     [relationship, setRelationship] = useState("本人"),
@@ -522,10 +560,29 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
     [mealQuery, setMealQuery] = useState("今晚安排一桌清淡家常饭，兼顾全家健康情况"),
     [participants, setParticipants] = useState<string[]>([]);
 
+  const [adding, setAdding] = useState(false), [range, setRange] = useState<7 | 30>(7);
+  const scored: {member: any; history: HealthScoreDay[]}[] = useMemo(() =>
+    (household?.members || []).map((member: any) => ({member, history: member.score_history || []})),
+    [household]);
+  const recorded = scored.filter(row => row.history.length > 0);
+  const total = recorded.reduce((sum, row) => sum + row.history[row.history.length - 1].score, 0);
+  const domain: [number,number] = scored.reduce(([low, high], row) => {
+    const points = row.history.map(day => day.score);
+    return [Math.min(low, 5*Math.floor(Math.min(...points)/5)), Math.max(high, 5*Math.ceil(Math.max(...points)/5))];
+  }, [80,90] as [number,number]);
+  const selectedHistory = scored.find(row => row.member.id === selectedMember?.id)?.history || [];
+  const selectedScore = selectedHistory[selectedHistory.length - 1];
+  const detailRef = useRef<HTMLElement>(null);
+  const memberRequest = useRef(0);
+  const [openingMember, setOpeningMember] = useState(false);
+  useEffect(() => { if (selectedMember) detailRef.current?.scrollIntoView({block: "start"}); }, [selectedMember?.id]);
+
   const loadHousehold = async (id: string) => {
     const value = await api<any>(`/api/v1/households/${id}`);
     setHousehold(value);
-    setParticipants(value.members.map((item: any) => item.id));
+    const ids: string[] = value.members.map((item: any) => item.id);
+    const previous = new Set<string>((household?.members || []).map((item:any)=>item.id));
+    setParticipants(current=>ids.filter(id=>!previous.has(id) || current.includes(id)));
     if (selectedMember) {
       const refreshed = value.members.find((item: any) => item.id === selectedMember.id);
       if (refreshed) setSelectedMember(await api(`/api/v1/household-members/${refreshed.id}`));
@@ -545,10 +602,12 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
       : detail;
   };
   useEffect(() => {
+    setInitializing(true);
+    setInitialError("");
     refresh()
-      .catch((reason) => setMessage(familyFeatureError(reason, "家庭健康数据加载失败")))
+      .catch((reason) => setInitialError(familyFeatureError(reason, "家庭健康数据加载失败")))
       .finally(() => setInitializing(false));
-  }, []);
+  }, [attempt]);
 
   const createHousehold = async (event: React.FormEvent) => {
     event.preventDefault(); setLoading("household"); setMessage("");
@@ -564,25 +623,33 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
     try {
       await api(`/api/v1/households/${household.id}/members`, {
         method: "POST", body: JSON.stringify({
-          display_name: memberName, relationship, age: age ? Number(age) : null,
-          member_type: relationship.includes("孩子") || relationship.includes("儿") || relationship.includes("女") ? "CHILD" : "ADULT",
+          display_name: memberName.trim(), relationship, age: age ? Number(age) : null,
+          member_type: memberType(relationship, age === "" ? null : Number(age)),
           goals: memberGoals,
           allergies: allergies.split(/[、,，]/).map((x) => x.trim()).filter(Boolean),
           dislikes: dislikes.split(/[、,，]/).map((x) => x.trim()).filter(Boolean),
           diagnosed_conditions: conditions.split(/[、,，]/).map((x) => x.trim()).filter(Boolean),
         }),
       });
-      setMemberName(""); setAge(""); setAllergies(""); setDislikes(""); setConditions(""); await loadHousehold(household.id);
+      setMemberName(""); setAge(""); setAllergies(""); setDislikes(""); setConditions(""); setRelationship("本人"); setMemberGoals(["GENERAL_HEALTH"]); setAdding(false); await loadHousehold(household.id);
       setMessage("家庭成员已加入，后续共餐会使用其已确认的健康信息。 ");
     } catch (reason) { setMessage(reason instanceof Error ? reason.message : "添加失败"); }
     finally { setLoading(""); }
   };
   const openMember = async (id: string) => {
-    setSelectedMember(await api(`/api/v1/household-members/${id}`)); setReport(null);
+    if (loading) return;
+    const request = ++memberRequest.current;
+    setOpeningMember(true);
+    try {
+      const value = await api(`/api/v1/household-members/${id}`);
+      if (request === memberRequest.current) { setSelectedMember(value); setReport(null); detailRef.current?.scrollIntoView({block:"start"}); }
+    } catch (reason) { if (request === memberRequest.current) setMessage(reason instanceof Error ? reason.message : "成员档案加载失败"); }
+    finally { if (request === memberRequest.current) setOpeningMember(false); }
   };
   const uploadReport = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file || !selectedMember || !household) return;
+    if (file.size > 8 * 1024 * 1024) { setMessage("请选择 8 MB 以内的体检报告"); event.target.value = ""; return; }
     setLoading("report"); setMessage("");
     try {
       const value = await api<any>("/api/v1/health-reports", {
@@ -623,25 +690,28 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
   };
   const generateMeal = async (event: React.FormEvent) => {
     event.preventDefault(); if (!household) return; setLoading("meal"); setMessage("");
+    const generation = mealGeneration.current;
     const userMessage = { id: createId(), role: "user", content: mealQuery };
     setConversationMessages((current) => [...current, userMessage]);
     try {
-      const value = await api<any>(`/api/v1/household-conversations/${conversationId}/turns`, {
+      const value = await planningTurn(`/api/v1/household-conversations/${conversationId}/turns`, {
         method: "POST", body: JSON.stringify({
           household_id: household.id, participant_ids: participants, query: mealQuery,
-          message: mealQuery, dish_count: 4, client_message_id: userMessage.id,
+          message: mealQuery, dish_count: 4, client_message_id: userMessage.id, use_account_model: true,
         }),
       });
+      if (generation !== mealGeneration.current) return;
       setMeal({ ...value, shared_dishes: value.current_menu || value.menu || [] });
       setConversationMessages((current) => [...current, {
         id: createId(), role: "assistant", content: value.assistant_message || "菜单已根据全家需求更新。",
       }]);
       setMealQuery("");
     } catch (reason) {
+      if (generation !== mealGeneration.current) return;
       setConversationMessages((current) => current.filter((item) => item.id !== userMessage.id));
       setMessage(reason instanceof Error ? reason.message : "家庭菜单生成失败");
     }
-    finally { setLoading(""); }
+    finally { if (generation === mealGeneration.current) setLoading(""); }
   };
   const restartMealConversation = () => {
     setConversationId(createId()); setConversationMessages([]); setMeal(null);
@@ -649,6 +719,7 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
   };
 
   if (initializing) return <Loading text="正在读取家庭健康空间" />;
+  if (initialError) return <LoadError message={initialError} retry={() => setAttempt(n => n + 1)}/>;
 
   if (!households.length && !household) return (
     <div className="product-page family-health-page">
@@ -666,62 +737,69 @@ export function FamilyHealthPage({ onRecipe }: { onRecipe: (id: string) => void 
     <div className="product-page family-health-page">
       <header className="product-hero family-hero">
         <div><p>家庭健康</p><h1>{household?.name || "我的家庭"}</h1><span>把每个人不同的健康边界，协调成一桌可以共同享用的饭。</span></div>
-        <div className="family-overview"><b>{household?.members?.length || 0}</b><span>位家庭成员</span><small>{household?.attention_count || 0} 项已确认指标需要关注</small></div>
+        <div className="family-overview"><span>家庭综合健康分</span><b>{recorded.length ? Math.round(total / recorded.length) : "—"}</b><span>{scored.length} 位成员 · {recorded.length ? `成员总分 ${total} / ${recorded.length * 100}` : "暂无评分记录"}</span><small>{household?.attention_count || 0} 项已确认指标需要关注</small></div>
       </header>
       <div className="medical-notice"><ShieldCheck /><span>本系统提供饮食与生活方式辅助信息，不用于疾病诊断或替代医生诊疗。</span></div>
-      {message && <p className="inline-feedback">{message}</p>}
-      <section className="family-member-grid">
-        {(household?.members || []).map((item: any) => (
-          <button className={`family-member-card product-card ${selectedMember?.id === item.id ? "active" : ""}`} key={item.id} onClick={() => openMember(item.id)}>
-            <span className="member-avatar">{item.display_name.slice(0, 1)}</span>
-            <div><b>{item.display_name}</b><small>{item.relationship} {item.age ? `· ${item.age}岁` : ""}</small></div>
-            <em>{item.goals.map((code: string) => goalLabel(goals, code)).join("、") || "保持健康"}</em>
-          </button>
-        ))}
-        <form className="add-member-card product-card" onSubmit={addMember}>
-          <Plus /><b>添加家庭成员</b>
-          <input required value={memberName} onChange={(e) => setMemberName(e.target.value)} placeholder="昵称，如妈妈、宝宝" />
-          <div><select value={relationship} onChange={(e) => setRelationship(e.target.value)}>{["本人", "父亲", "母亲", "配偶", "儿子", "女儿", "祖父母", "其他"].map((x) => <option key={x}>{x}</option>)}</select><input type="number" min="0" max="120" value={age} onChange={(e) => setAge(e.target.value)} placeholder="年龄" /></div>
-          <select value={memberGoals[0]} onChange={(e) => setMemberGoals([e.target.value])}>{goals.map((goal) => <option value={goal.code} key={goal.code}>{goal.label}</option>)}</select>
-          <input value={allergies} onChange={(e) => setAllergies(e.target.value)} placeholder="过敏食材（可选，顿号分隔）" />
-          <input value={dislikes} onChange={(e) => setDislikes(e.target.value)} placeholder="明确忌口（可选）" />
-          <input value={conditions} onChange={(e) => setConditions(e.target.value)} placeholder="医生明确诊断（可选）" />
-          <button disabled={loading === "member"}>加入家庭</button>
-        </form>
+      {message && <p className="inline-feedback" role="status">{message}</p>}
+      <div className="family-score-tools"><h2>成员健康趋势</h2><div className="period-switch" aria-label="得分趋势周期">
+        {([7,30] as const).map(n=><button key={n} aria-pressed={range===n} className={range===n?"active":""} onClick={()=>setRange(n)}>近 {n} 天</button>)}
+      </div><button className="outline-action" aria-expanded={adding} onClick={()=>setAdding(!adding)}>{adding?<X/>:<Plus/>}{adding?"收起表单":"添加家庭成员"}</button></div>
+      {adding && <form className="add-member-card product-card" onSubmit={addMember}>
+          <b>新成员档案</b>
+          <label>成员昵称<input autoFocus required maxLength={80} value={memberName} onChange={(e) => setMemberName(e.target.value)} placeholder="昵称，如妈妈、宝宝" /></label>
+          <div className="member-relationship-age"><label>成员关系<select value={relationship} onChange={(e) => setRelationship(e.target.value)}>{["本人", "父亲", "母亲", "配偶", "儿子", "女儿", "祖父母", "其他"].map((x) => <option key={x}>{x}</option>)}</select></label><label>年龄<input type="number" min="0" max="120" value={age} onChange={(e) => setAge(e.target.value)} placeholder="年龄" /></label></div>
+          <label>健康目标<select value={memberGoals[0]} onChange={(e) => setMemberGoals([e.target.value])}>{goals.map((goal) => <option value={goal.code} key={goal.code}>{goal.label}</option>)}</select></label>
+          <label>过敏食材<input value={allergies} onChange={(e) => setAllergies(e.target.value)} placeholder="可选，多项用顿号分隔" /></label>
+          <label>明确忌口<input value={dislikes} onChange={(e) => setDislikes(e.target.value)} placeholder="可选" /></label>
+          <label>医生明确诊断<input value={conditions} onChange={(e) => setConditions(e.target.value)} placeholder="可选" /></label>
+          <button disabled={!!loading || openingMember || !memberName.trim()}>加入家庭</button>
+        </form>}
+      <section className="family-score-grid">
+        {scored.map(({member,history}, index) => <MemberScoreCard key={member.id} member={member} history={history} index={index} days={range} domain={domain}
+          disabled={!!loading} selected={selectedMember?.id===member.id} open={()=>openMember(member.id)} goals={(member.goals || []).map((code:string)=>goalLabel(goals,code)).join("、") || "保持健康"}/>)}
+        {!scored.length && <Empty text="添加第一位家庭成员后即可查看健康趋势" />}
       </section>
       {selectedMember && <>
-        <section className="member-health-detail product-card">
+        <section ref={detailRef} className="member-health-detail product-card">
           <div className="card-title"><div><h2>{selectedMember.display_name}的健康档案</h2><p>诊断信息与体检观察指标分开记录</p></div><Target /></div>
+          {selectedScore && <MemberBreakdown member={selectedMember} day={selectedScore}/>}
+          <div className="member-profile-line"><span>{selectedMember.relationship}{selectedMember.age != null && " · "+selectedMember.age+" 岁"}</span>
+            {!!selectedMember.preferences?.length && <span>偏好 · {selectedMember.preferences.join("、")}</span>}
+            {!!selectedMember.allergies?.length && <span>过敏食材 · {selectedMember.allergies.join("、")}</span>}
+            {!!selectedMember.dislikes?.length && <span>忌口 · {selectedMember.dislikes.join("、")}</span>}</div>
           <div className="health-detail-columns">
             <div><h3>当前健康目标</h3><div className="goal-pills">{selectedMember.goals.map((code: string) => <span key={code}>{goalLabel(goals, code)}</span>)}</div></div>
             <div><h3>已确认指标</h3><p>{selectedMember.confirmed_metrics?.length ? `${selectedMember.confirmed_metrics.length} 项结构化记录` : "尚无已确认体检指标"}</p></div>
-            <label className="report-upload"><input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={uploadReport} disabled={loading === "report"} /><FileText /><span><b>{loading === "report" ? "正在识别" : "上传体检报告"}</b><small>PDF、JPG、PNG、WebP，最大 8MB</small></span></label>
+            <label className="report-upload"><input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={uploadReport} disabled={!!loading || openingMember} /><FileText /><span><b>{loading === "report" ? "正在识别" : "上传体检报告"}</b><small>PDF、JPG、PNG、WebP，最大 8MB</small></span></label>
           </div>
           {!!selectedMember.dietary_guidance?.length && <div className="diet-guidance"><h3>饮食关注</h3>{selectedMember.dietary_guidance.map((item: any) => <article key={item.rule_id}><b>{item.title}</b><p>{[...(item.strategy.prefer || []).map((x: string) => `优先：${x}`), ...(item.strategy.reduce || []).map((x: string) => `减少：${x}`)].join("；")}</p><small>来源：{item.evidence.organization} · {item.evidence.document}</small></article>)}</div>}
         </section>
         <MetricTrend metrics={selectedMember.confirmed_metrics || []} />
       </>}
       {report && <section className="report-review product-card">
-        <div className="card-title"><div><h2>报告识别结果</h2><p>自动识别不会直接写入档案，请逐项核对</p></div><button className="delete-report-button" type="button" onClick={deleteReport} disabled={loading === "delete-report"}><Trash2 />删除报告</button></div>
+        <div className="card-title"><div><h2>报告识别结果</h2><p>自动识别不会直接写入档案，请逐项核对</p></div><button className="delete-report-button" type="button" onClick={deleteReport} disabled={!!loading || openingMember}><Trash2 />删除报告</button></div>
         {report.metrics?.length ? <>
           <div className="metric-review-list">{report.metrics.map((item: any, index: number) => <article className={item.decision === "IGNORE" ? "ignored" : ""} key={item.id}><div><b>{item.metric_name}</b><small>原始名称：{item.raw_name}</small></div><label className="metric-value-edit"><input type="number" step="any" value={item.value_numeric ?? ""} disabled={item.decision === "IGNORE"} aria-label={`修改${item.metric_name}数值`} onChange={(event) => setReport((current: any) => ({ ...current, metrics: current.metrics.map((metric: any, metricIndex: number) => metricIndex === index ? { ...metric, value_numeric: event.target.value } : metric) }))} /><span>{item.unit || "未识别单位"}</span></label><span>{item.reference_text ? `报告参考：${item.reference_text}` : "报告未提供参考区间"}</span><div className="metric-review-action"><em className={item.abnormal_flag.toLowerCase()}>{item.abnormal_flag === "HIGH" ? "高于报告范围" : item.abnormal_flag === "LOW" ? "低于报告范围" : item.abnormal_flag === "NORMAL" ? "报告范围内" : "待人工确认"}</em><button type="button" onClick={() => setReport((current: any) => ({ ...current, metrics: current.metrics.map((metric: any, metricIndex: number) => metricIndex === index ? { ...metric, decision: metric.decision === "IGNORE" ? "CONFIRM" : "IGNORE" } : metric) }))}>{item.decision === "IGNORE" ? "恢复" : "忽略"}</button></div></article>)}</div>
-          {report.status !== "CONFIRMED" && <button className="primary-wide" onClick={confirmReport} disabled={loading === "confirm"}>{loading === "confirm" ? "正在保存" : "保存确认与修改"}</button>}
+          {report.status !== "CONFIRMED" && <button className="primary-wide" onClick={confirmReport} disabled={!!loading || openingMember}>{loading === "confirm" ? "正在保存" : "保存确认与修改"}</button>}
         </> : <div className="report-empty"><AlertTriangle /><p>未能可靠识别结构化指标。请上传文字清晰的报告，系统不会猜测缺失数据。</p></div>}
       </section>}
       {!!household?.members?.length && <section className="household-meal-builder product-card">
-        <div className="card-title"><div><h2>家庭共餐对话</h2><p>可以继续追加要求、局部替换或否定方案，系统会保留前文约束</p></div><button className="restart-family-chat" type="button" onClick={restartMealConversation}>新对话</button></div>
-        <div className="participant-picker">{household.members.map((item: any) => <label key={item.id}><input type="checkbox" checked={participants.includes(item.id)} onChange={(e) => setParticipants((current) => e.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} /><span>{item.display_name}</span></label>)}</div>
+        <div className="card-title"><div><h2>家庭共餐对话</h2><p>可以继续追加要求、局部替换或否定方案，系统会保留前文约束</p></div><button className="restart-family-chat" type="button" disabled={loading === "meal"} onClick={restartMealConversation}>新对话</button></div>
+        <div className="participant-picker">{household.members.map((item: any) => <label key={item.id}><input type="checkbox" disabled={loading === "meal"} checked={participants.includes(item.id)} onChange={(e) => setParticipants((current) => e.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} /><span>{item.display_name}</span></label>)}</div>
         {!!conversationMessages.length && <div className="family-chat-history">{conversationMessages.map((item) => <article className={item.role} key={item.id}><b>{item.role === "user" ? "我的要求" : "膳食助手"}</b><p>{item.content}</p></article>)}</div>}
-        <form onSubmit={generateMeal}><textarea required value={mealQuery} onChange={(e) => setMealQuery(e.target.value)} placeholder={meal ? "继续说：少放辣、把鱼换掉、回到上一版……" : "描述这一餐的时间、口味和场景"} /><button disabled={loading === "meal" || !participants.length || !mealQuery.trim()}>{loading === "meal" ? "正在协调全家需求" : meal ? "继续调整" : "安排这顿家庭饭"}</button></form>
+        <form onSubmit={generateMeal}><textarea required disabled={loading === "meal"} aria-label="家庭共餐需求" value={mealQuery} onChange={(e) => setMealQuery(e.target.value)} placeholder={meal ? "继续说：少放辣、把鱼换掉、回到上一版……" : "描述这一餐的时间、口味和场景"} /><button disabled={!!loading || openingMember || !participants.length || !mealQuery.trim()}>{loading === "meal" ? "正在协调全家需求" : meal ? "继续调整" : "安排这顿家庭饭"}</button></form>
         {meal && <div className="household-meal-result">
-          <h3>全家共享</h3><div className="shared-dish-grid">{(meal.shared_dishes || []).map((dish: any) => <button key={dish.recipe_id} onClick={() => onRecipe(dish.recipe_id)}><b>{dish.name}</b><span>{dish.ingredients?.slice(0, 6).join("、")}</span><small>{dish.ingredient_readiness?.summary || "可查看食材准备情况"}{dish.appliance_suggestions?.[0] ? ` · 适合${dish.appliance_suggestions[0].appliance_name}` : ""}</small></button>)}</div>
+          <h3>全家共享</h3><div className="shared-dish-grid">{(meal.shared_dishes || []).map((dish: any) => <button key={dish.recipe_id} onClick={() => onRecipe(dish.recipe_id)}><b>{dish.name}</b><DishRequirements labels={dish.matched_requirements}/><span>{dish.ingredients?.slice(0, 6).join("、")}</span><small>{dish.ingredient_readiness?.summary || "可查看食材准备情况"}{dish.appliance_suggestions?.[0] ? ` · 适合${dish.appliance_suggestions[0].appliance_name}` : ""}</small></button>)}</div>
           <h3>成员适配</h3><div className="member-adjustments">{(meal.member_adjustments || []).map((item: any) => <article key={item.member_id}><b>{item.display_name}</b><p>{item.focus?.join("、") || "保持食物多样"}</p><small>{item.portion_guidance}</small></article>)}</div>
+          <MealIntake plan={meal.intake_plan ?? meal.numeric_nutrition}/>
           {!!meal.conflict_explanations?.length && <div className="conflict-note"><AlertTriangle />{meal.conflict_explanations.map((item: any) => item.resolution).join("；")}</div>}
         </div>}
       </section>}
     </div>
   );
 }
+
+const applianceCategories: Record<string, string> = { FRIDGE: "冰箱", OVEN: "烤箱", STEAMER: "蒸箱", STEAM_OVEN: "蒸烤一体机", STOVE: "灶具", OTHER: "其他设备" };
 
 export function KitchenPage() {
   const [households, setHouseholds] = useState<any[]>([]),
@@ -731,39 +809,65 @@ export function KitchenPage() {
     [displayName, setDisplayName] = useState("方太蒸烤一体机"),
     [model, setModel] = useState(""),
     [message, setMessage] = useState("");
-  const categories: Record<string, string> = { FRIDGE: "冰箱", OVEN: "烤箱", STEAMER: "蒸箱", STEAM_OVEN: "蒸烤一体机", STOVE: "灶具", OTHER: "其他设备" };
+  const [busy, setBusy] = useState("");
+  const [loading, setLoading] = useState(true), [loadError, setLoadError] = useState(""), [attempt, setAttempt] = useState(0);
+  const remove = async (item: any) => {
+    if (busy || !window.confirm("从我的厨房移除“" + item.display_name + "”？")) return;
+    setBusy(item.id);
+    try {
+      await api(`/api/v1/households/${householdId}/appliances/${item.id}`, {method:"DELETE"});
+      setItems(current=>current.filter(row=>row.id!==item.id)); setMessage("设备已移除");
+    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "移除失败"); }
+    finally { setBusy(""); }
+  };
   const load = async (id: string) => { setItems(await api(`/api/v1/households/${id}/appliances`)); };
-  useEffect(() => { api<any[]>("/api/v1/households").then((value) => { setHouseholds(value); if (value.length) { setHouseholdId(value[0].id); load(value[0].id); } }); }, []);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setLoadError("");
+    api<any[]>("/api/v1/households").then(async value => {
+      const id = value[0]?.id || "";
+      const devices = id ? await api<any[]>(`/api/v1/households/${id}/appliances`) : [];
+      if (active) { setHouseholds(value); setHouseholdId(id); setItems(devices); }
+    }).catch(reason => { if (active) setLoadError(reason.message || "厨房设备加载失败"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [attempt]);
   const submit = async (event: React.FormEvent) => {
-    event.preventDefault(); if (!householdId) return;
+    event.preventDefault(); if (!householdId || busy || !displayName.trim()) return;
+    setBusy("add");
     try {
       await api(`/api/v1/households/${householdId}/appliances`, { method: "POST", body: JSON.stringify({ brand: "方太", category, display_name: displayName, model: model || null, capabilities: {}, source: "USER_CONFIRMED" }) });
       setModel(""); setMessage("设备已加入家庭厨房，菜谱详情将展示适配建议。 "); await load(householdId);
     } catch (reason) { setMessage(reason instanceof Error ? reason.message : "添加失败"); }
+    finally { setBusy(""); }
   };
   return <div className="product-page kitchen-page">
-    <header className="product-hero kitchen-hero"><div><p>我的厨房</p><h1>让菜谱适配家里的设备</h1><span>依据真实菜谱烹饪方式提供设备建议，不会伪装远程控制方太厨电。</span></div><div className="home-wellness"><CookingPot /><b>设备适配建议</b></div></header>
-    <div className="advice-only"><ShieldCheck /><span>当前为建议模式：系统不会启动设备，也不会在缺少可靠来源时编造温度参数。</span></div>
-    {message && <p className="inline-feedback">{message}</p>}
-    {!households.length ? <section className="product-card kitchen-empty"><House /><h2>请先创建家庭</h2><p>在“家庭健康”页面创建家庭后即可维护厨房设备。</p></section> : <>
+    <header className="product-hero kitchen-hero"><div><p>我的厨房</p><h1>让菜谱适配家里的设备</h1><span>记录家里的厨电，查看每道菜适合的设备和烹饪方式。</span></div><div className="home-wellness"><CookingPot /><b>设备适配建议</b></div></header>
+    {message && <p className="inline-feedback" role="status">{message}</p>}
+    {loading ? <Loading text="正在读取家庭厨电"/> : loadError ? <LoadError message={loadError} retry={() => setAttempt(n => n + 1)}/> : !households.length ? <section className="product-card kitchen-empty"><House /><h2>请先创建家庭</h2><p>在“家庭健康”页面创建家庭后即可维护厨房设备。</p></section> : <>
       <form className="appliance-form product-card" onSubmit={submit}>
         <div><CookingPot /><span><b>添加家庭厨电</b><small>型号可选，只记录你确认存在的设备</small></span></div>
-        <label><span>设备类型</span><select value={category} onChange={(e) => { setCategory(e.target.value); setDisplayName(`方太${categories[e.target.value]}`); }}>{Object.entries(categories).map(([code, label]) => <option value={code} key={code}>{label}</option>)}</select></label>
+        <label><span>设备类型</span><select value={category} onChange={(e) => { setCategory(e.target.value); setDisplayName(`方太${applianceCategories[e.target.value]}`); }}>{Object.entries(applianceCategories).map(([code, label]) => <option value={code} key={code}>{label}</option>)}</select></label>
         <label><span>显示名称</span><input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></label>
         <label><span>型号（可选）</span><input value={model} onChange={(e) => setModel(e.target.value)} placeholder="仅填写真实型号" /></label>
-        <button>加入我的厨房</button>
+        <button disabled={!!busy || !displayName.trim()}>加入我的厨房</button>
       </form>
-      <section className="appliance-grid">{items.map((item) => <article className="product-card appliance-card" key={item.id}><span><CookingPot /></span><div><small>{item.brand} · {categories[item.category] || item.category}</small><h2>{item.display_name}</h2><p>{item.model || "未记录具体型号"}</p></div><em>可用</em><footer>仅提供菜谱适配建议</footer></article>)}{!items.length && <div className="product-card kitchen-empty"><CookingPot /><p>还没有记录厨房设备</p></div>}</section>
+      <section className="appliance-grid">{items.map((item) => <article className="product-card appliance-card" key={item.id}><span><CookingPot /></span><div><small>{item.brand} · {applianceCategories[item.category] || item.category}</small><h2>{item.display_name}</h2><p>{item.model || "未记录具体型号"}</p></div><em>{item.status==="AVAILABLE"?"可用":"已停用"}</em><footer>菜谱适配建议<button className="remove-device" disabled={!!busy} onClick={()=>remove(item)} aria-label={"移除"+item.display_name}><Trash2/>移除设备</button></footer></article>)}{!items.length && <div className="product-card kitchen-empty"><CookingPot /><p>还没有记录厨房设备</p></div>}</section>
     </>}
   </div>;
 }
 
-export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
+export function PlanPage({ openPlan, onNewChat }: { openPlan: (id: string) => void; onNewChat: () => void }) {
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [days, setDays] = useState<3 | 7>(3);
   const [query, setQuery] = useState("家常、营养均衡，工作日不要太复杂"),
-    [start, setStart] = useState(new Date().toISOString().slice(0, 10));
-  const [plans, setPlans] = useState<Record<3 | 7, any>>({ 3: null, 7: null }),
-    [loading, setLoading] = useState(false),
+    [start, setStart] = useState(() => {
+      const today = new Date();
+      return [today.getFullYear(), String(today.getMonth() + 1).padStart(2, "0"), String(today.getDate()).padStart(2, "0")].join("-");
+    });
+  const [loading, setLoading] = useState(false),
     [scenarios, setScenarios] = useState<any[]>([]),
     [scenarioCode, setScenarioCode] = useState(""),
     [message, setMessage] = useState("");
@@ -772,8 +876,7 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
       .then((value) => setScenarios(value.items || []))
       .catch(() => setScenarios([]));
   }, []);
-  const plan = plans[days];
-  const scenario = scenarios.find((item) => item.code === scenarioCode);
+
   const generate = async () => {
     const selectedDays = days;
     setLoading(true);
@@ -788,81 +891,24 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
           scenario_code: scenarioCode || null,
         }),
       });
-      setPlans((current) => ({ ...current, [selectedDays]: created }));
-      const filter = created?.scenario_filter;
-      if (filter?.applied) {
-        setMessage(
-          `已按「${created?.scenario?.name || scenario?.name || "所选场景"}」在三餐候选中排除 ${filter.removed} 道菜谱` +
-            `（剩余 ${filter.candidates_after} 道可选）`,
-        );
-      } else if (filter?.reason) {
-        setMessage(filter.reason);
-      }
+      if (mounted.current) openPlan(created.id);
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : "生成失败");
     } finally {
       setLoading(false);
     }
   };
-  const createShopping = async () => {
-    if (!plan) return;
-    await api("/api/v1/shopping-list", {
-      method: "POST",
-      body: JSON.stringify({
-        plan_id: plan.id,
-        title: `${days}日计划采购清单`,
-      }),
-    });
-    setMessage("购物清单已经生成");
-  };
-  const replaceMeal = async (meal: any) => {
-    if (!plan) return;
-    const selectedDays = days;
-    setMessage(`正在重新安排${meal.date}的${meal.meal_type}…`);
-    try {
-      const value = await api(
-        `/api/v1/plans/${plan.id}/meals/${meal.id}/replace`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            days: 1,
-            start_date: meal.date,
-            query: `${query}，请更换这一餐并保持整体计划协调`,
-          }),
-        },
-      );
-      setPlans((current) => ({ ...current, [selectedDays]: value }));
-      setMessage("只更换了这一餐，其余安排保持不变");
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "更换失败");
-    }
-  };
-  const grouped = useMemo(() => {
-    if (!plan) return [];
-    const byDate = sortMeals(plan.meals).reduce(
-      (all: Record<string, any[]>, meal: any) => {
-        (all[meal.date] ||= []).push(meal);
-        return all;
-      },
-      {},
-    );
-    return Object.entries(byDate).sort(([left], [right]) =>
-      left.localeCompare(right),
-    );
-  }, [plan]);
-  return (
-    <div className="product-page">
-      <PageIntro
-        title="膳食计划"
-        text="在同一页面切换三日或七日，一次统筹早餐、午餐和晚餐。"
-        action={
-          <div className="plan-intro-actions">
+  return <div className="product-page">
+    <PageIntro title="膳食计划" text="选择周期和开始日期，为每天的早、中、晚餐生成安排。" action={
+          <div className="plan-heading-actions">
+            <button type="button" className="new-planning-chat" onClick={onNewChat}><MessageSquarePlus aria-hidden="true"/>开启新对话</button>
             <div className="period-switch" role="tablist" aria-label="计划周期">
               {([3, 7] as const).map((value) => (
                 <button
                   key={value}
                   type="button"
                   role="tab"
+                  disabled={loading}
                   aria-selected={days === value}
                   className={days === value ? "active" : ""}
                   onClick={() => {
@@ -874,56 +920,90 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
                 </button>
               ))}
             </div>
-            {plan && (
-              <button className="outline-action" onClick={createShopping}>
-                <ShoppingBasket />
-                生成购物清单
-              </button>
-            )}
           </div>
-        }
-      />
-      <section className="plan-builder product-card">
+    }/>
+      <form className="plan-builder meal-plan-form product-card" onSubmit={e => { e.preventDefault(); if (!loading && query.trim() && start) generate(); }}>
         <label>
           <span>从哪天开始</span>
           <input
-            type="date"
+            type="date" disabled={loading}
             value={start}
             onChange={(e) => setStart(e.target.value)}
           />
+        </label>
+        <label className="plan-scenario">
+          <span>膳食场景</span>
+          <span className="plan-select-wrap">
+            <select value={scenarioCode} disabled={loading} onChange={e => setScenarioCode(e.target.value)}>
+              <option value="">不指定（按档案）</option>
+              {scenarios.map(item => <option value={item.code} key={item.code}>{item.name}</option>)}
+            </select>
+            <ChevronDown aria-hidden="true" />
+          </span>
         </label>
         <label className="plan-query">
           <span>这几天怎么吃</span>
           <input
             value={query}
+            disabled={loading}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="说说口味、时间和场景"
           />
         </label>
-        <label>
-          <span>膳食场景</span>
-          <select value={scenarioCode} onChange={(e) => setScenarioCode(e.target.value)}>
-            <option value="">不指定（按档案）</option>
-            {scenarios.map((item) => (
-              <option value={item.code} key={item.code}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button onClick={generate} disabled={loading || !query.trim()}>
+        <button type="submit" disabled={loading || !query.trim() || !start}>
           {loading ? <LoaderCircle className="spin" /> : <ChefHat />}
           {loading ? "正在统筹" : "生成计划"}
         </button>
-      </section>
-      {message && (
-        <div className="gentle-message" role="status">
-          {message}
-        </div>
-      )}
-      {loading ? (
-        <Loading text={`正在统筹未来 ${days} 天`} />
-      ) : plan ? (
+      </form>
+    {message && <div className="gentle-message" role="status">{message}</div>}
+    {loading && <Loading text={`正在统筹未来 ${days} 天`}/>}
+  </div>;
+}
+
+export function PlanDetailPage({id, openPlan, back, onRecipe, openShopping}: {
+  id: string; openPlan: (id:string)=>void; back: ()=>void; onRecipe: (id:string)=>void; openShopping:(id:string)=>void;
+}) {
+  const [plan, setPlan] = useState<any>(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false);
+  useEffect(()=>{
+    let active=true;
+    api(`/api/v1/plans/${id}`).then(data=>{if(active)setPlan(data);}).catch(reason=>{if(active)setMessage(reason.message);});
+    return ()=>{active=false;};
+  },[id]);
+  const act = async (action: "replace" | "copy" | "regenerate" | "shopping" | "delete", meal?: any) => {
+    if (busy || !plan) return;
+    if (action==="delete" && !window.confirm("删除这份方案？已生成的购物清单会保留。")) return;
+    setBusy(true);setMessage("");
+    const path = `/api/v1/plans/${id}`;
+    try {
+      if(action==="replace"){
+        setPlan(await api(path + "/meals/" + meal.id + "/replace", {method:"POST", body:JSON.stringify({
+          days:1, start_date:meal.date, query:(plan.constraints?.query || "家常营养均衡") + "，更换这一餐",
+        })}));
+        setMessage(meal.date + "的" + meal.meal_type + "已更新");
+      } else if(action==="shopping") {
+        const list=await api("/api/v1/shopping-list",{method:"POST",body:JSON.stringify({plan_id:id,title:plan.title+"采购清单"})});
+        openShopping(list.id);
+      } else if(action==="delete") {
+        await api(path,{method:"DELETE"});back();
+      } else {
+        const created=await api(path + "/" + action,{method:"POST"});openPlan(created.id);
+      }
+    } catch (reason) {setMessage(reason instanceof Error ? reason.message : "方案操作失败");}
+    finally {setBusy(false);}
+  };
+  const grouped = useMemo(()=> {
+    const groups: Record<string,any[]> = {};
+    for(const meal of sortMeals(plan?.meals || [])) (groups[meal.date] ||= []).push(meal);
+    return Object.entries(groups);
+  },[plan]);
+  return <div className="product-page">
+    <div><button className="outline-action" onClick={back}>← 返回我的方案</button></div>
+    {message && <div className="gentle-message" role="status">{message}</div>}
+    {plan ? <><PageIntro title={plan.title} text={plan.start_date+" 开始 · "+plan.days+" 天 · "+(plan.constraints?.query || "膳食安排")}/>
+      {plan.constraints?.scenario?.name && <p className="gentle-message">{plan.constraints.scenario.name} · {plan.constraints.scenario_filter?.reason || "已应用所选场景"}</p>}
+      <div className="plan-actions"><button disabled={busy} onClick={()=>act("shopping")}><ShoppingBasket/>生成购物清单</button>
+        <button disabled={busy} onClick={()=>act("copy")}>复制这份计划</button><button disabled={busy} onClick={()=>act("regenerate")}>重新生成</button>
+        <button disabled={busy} className="danger-action" onClick={()=>act("delete")}>删除这份方案</button></div>
         <div className="day-plan-list">
           {grouped.map(([day, meals]) => (
             <section className="day-plan product-card" key={day}>
@@ -942,24 +1022,23 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
                   <div className="meal-name">
                     <b>{meal.meal_type}</b>
                     <span>{meal.nutrition?.summary || "结构已检查"}</span>
-                    <button onClick={() => replaceMeal(meal)}>换这一餐</button>
+                    <button disabled={busy} onClick={() => act("replace", meal)}>换这一餐</button>
                   </div>
-                  <div className="mini-recipe-row">
+                  <div><div className="mini-recipe-row">
                     {meal.menu.map((dish: MenuItem) => (
                       <button
                         key={dish.recipe_id}
                         onClick={() => onRecipe(dish.recipe_id)}
                       >
                         <img
-                          src={
-                            dish.image?.url ||
-                            "/assets/images/recipes/recipe-placeholder.svg"
-                          }
+                          src={dish.image?.thumbnail_url || dish.image?.url || recipePlaceholder}
+                          onError={showRecipePlaceholder}
                           alt=""
                           loading="lazy"
                         />
                         <span>
                           <b>{dish.name}</b>
+                          <DishRequirements labels={dish.matched_requirements}/>
                           <small>
                             {dish.estimated_minutes} 分钟 ·{" "}
                             {dish.ingredient_readiness?.summary}
@@ -967,96 +1046,90 @@ export function PlanPage({ onRecipe }: { onRecipe: (id: string) => void }) {
                         </span>
                       </button>
                     ))}
-                  </div>
+                  </div><MealIntake plan={meal.nutrition?.intake_plan}/></div>
                 </div>
               ))}
             </section>
           ))}
         </div>
-      ) : (
-        <Empty text={`输入这几天的需要，生成一份完整的 ${days} 日计划`} />
-      )}
-    </div>
-  );
+    </> : !message && <Loading text="正在打开方案详情"/>}
+  </div>;
 }
 
-export function ShoppingPage() {
+export function ShoppingPage({initialId, onSelect}: {initialId?:string; onSelect:(id:string)=>void}) {
   const [lists, setLists] = useState<any[]>([]),
     [active, setActive] = useState<any>(null),
     [loading, setLoading] = useState(true);
   const [customName, setCustomName] = useState(""),
     [customQuantity, setCustomQuantity] = useState(""),
     [message, setMessage] = useState("");
-  const load = (preferredId?: string) =>
-    api<any[]>("/api/v1/shopping-list")
-      .then(async (values) => {
-        setLists(values);
-        const next = values.find((item) => item.id === preferredId) || values[0];
-        setActive(next ? await api(`/api/v1/shopping-list/${next.id}`) : null);
-      })
-      .finally(() => setLoading(false));
-  useEffect(() => {
-    void load();
-  }, []);
-  const open = async (id: string) =>
-    setActive(await api(`/api/v1/shopping-list/${id}`));
-  const toggle = async (item: any) =>
-    setActive(
-      await api(`/api/v1/shopping-list/${active.id}/items/${item.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ checked: !item.checked }),
-      }),
-    );
-  const remove = async (item: any) => {
-    await api(`/api/v1/shopping-list/${active.id}/items/${item.id}`, {
-      method: "DELETE",
+  const [busy,setBusy]=useState(false), [newTitle,setNewTitle]=useState("");
+  const [loadError, setLoadError] = useState(""), [attempt, setAttempt] = useState(0);
+  const activeId=active?.id;
+  const load = async (preferredId?:string) => {
+    const values=await api<any[]>("/api/v1/shopping-list");
+    setLists(values);
+    const next=values.find(item=>item.id===preferredId) || values[0];
+    if(preferredId && next?.id!==preferredId)setMessage("原清单已移除");
+    setActive(next ? await api("/api/v1/shopping-list/"+next.id) : null);
+  };
+  useEffect(()=>{
+    setLoading(true);
+    setLoadError("");
+    load(initialId).catch(reason=>setLoadError(reason.message || "购物清单加载失败")).finally(()=>setLoading(false));
+  },[initialId, attempt]);
+  const perform = async (work:()=>Promise<void>) => {
+    if(busy)return;
+    setBusy(true);setMessage("");
+    try {await work();} catch(reason){setMessage(reason instanceof Error ? reason.message : "采购清单更新失败");}
+    finally{setBusy(false);}
+  };
+  const itemsPath="/api/v1/shopping-list/"+activeId+"/items";
+  const updateItem=(id:string, values:Record<string,unknown>)=>perform(async()=>{
+    setActive(await api(itemsPath+"/"+id,{method:"PATCH",body:JSON.stringify(values)}));
+  });
+  const remove=(item:any)=>perform(async()=>{
+    await api(itemsPath+"/"+item.id,{method:"DELETE"}); await load(activeId);
+  });
+  const removeList = (list:any) => {
+    if(window.confirm("删除“"+list.title+"”及其中的采购项目？")) void perform(async()=>{
+      await api("/api/v1/shopping-list/"+list.id,{method:"DELETE"});
+      if(initialId===list.id) onSelect("");
+      else {await load(activeId===list.id ? undefined : activeId);setMessage("购物清单已删除");}
     });
-    open(active.id);
   };
-  const removeList = async (list: any) => {
-    if (!window.confirm(`确定删除“${list.title}”吗？清单中的采购项目将一并删除。`)) return;
-    setMessage("");
-    try {
-      await api(`/api/v1/shopping-list/${list.id}`, { method: "DELETE" });
-      const preferredId = active?.id === list.id ? undefined : active?.id;
-      await load(preferredId);
-      setMessage("购物清单已删除");
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "删除失败");
-    }
+  const addCustom=(event:React.FormEvent)=>{
+    event.preventDefault();if(!customName.trim() || !active)return;
+    void perform(async()=>{
+      setActive(await api(itemsPath,{method:"POST",body:JSON.stringify({ingredient_name:customName.trim(),quantity_text:customQuantity.trim()||null})}));
+      setCustomName("");setCustomQuantity("");
+    });
   };
-  const addCustom = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!active || !customName.trim()) return;
-    setActive(
-      await api(`/api/v1/shopping-list/${active.id}/items`, {
-        method: "POST",
-        body: JSON.stringify({
-          ingredient_name: customName,
-          quantity_text: customQuantity || null,
-        }),
-      }),
-    );
-    setCustomName("");
-    setCustomQuantity("");
+  const createList=(event:React.FormEvent)=>{
+    event.preventDefault();if(!newTitle.trim())return;
+    void perform(async()=>{
+      const created=await api("/api/v1/shopping-list",{method:"POST",body:JSON.stringify({manual:true,title:newTitle.trim()})});
+      setNewTitle("");onSelect(created.id);
+    });
   };
-  const updateQuantity = async (item: any, quantityText: string) =>
-    setActive(
-      await api(`/api/v1/shopping-list/${active.id}/items/${item.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ quantity_text: quantityText }),
-      }),
-    );
+  const stock=()=>perform(async()=>{
+    const result=await api("/api/v1/shopping-list/"+activeId+"/stock",{method:"POST"});
+    await load(activeId);setMessage(result.stocked+" 项食材已放入冰箱");
+  });
+  const items:any[]=[...(active?.items || [])].sort((a,b)=>Number(a.already_owned)-Number(b.already_owned));
+  const bought=items.filter(item=>item.checked && !item.already_owned).length;
   if (loading) return <Loading text="正在整理购物清单" />;
+  if (loadError) return <LoadError message={loadError} retry={() => setAttempt(n => n + 1)}/>;
   return (
     <div className="product-page">
       <PageIntro
         title="购物清单"
-        text="从计划中扣除冰箱已有食材，只留下真正需要采购的内容。"
+        text="从膳食方案生成清单，也可以自行创建。勾选已购食材后即可入库。"
       />
       {message && <div className="gentle-message" role="status">{message}</div>}
+      <form className="pantry-create product-card" onSubmit={createList}><label>新清单名称<input value={newTitle} maxLength={160} onChange={e=>setNewTitle(e.target.value)} placeholder="例如：周末采购"/></label><button className="outline-action" disabled={busy||!newTitle.trim()}><Plus/>创建清单</button></form>
       {!lists.length ? (
-        <Empty text="还没有购物清单，可以先从膳食计划生成" />
+        <Empty text="还没有购物清单，可以在上方创建第一份清单" />
       ) : (
         <div className="shopping-layout">
           <aside className="shopping-index product-card">
@@ -1065,7 +1138,7 @@ export function ShoppingPage() {
                 className={`shopping-index-row ${active?.id === list.id ? "active" : ""}`}
                 key={list.id}
               >
-                <button className="shopping-index-main" onClick={() => open(list.id)}>
+                <button className="shopping-index-main" aria-current={active?.id === list.id ? "true" : undefined} disabled={busy} onClick={() => onSelect(list.id)}>
                   <ShoppingBasket />
                   <span>
                     <b>{list.title}</b>
@@ -1074,6 +1147,7 @@ export function ShoppingPage() {
                 </button>
                 <button
                   className="shopping-list-delete"
+                  disabled={busy}
                   onClick={() => removeList(list)}
                   aria-label={`删除购物清单${list.title}`}
                   title="删除清单"
@@ -1085,46 +1159,49 @@ export function ShoppingPage() {
           </aside>
           <section className="shopping-sheet product-card">
             <h2>{active?.title}</h2>
-            <p>已拥有的食材保留在清单中，方便核对。</p>
+            <div className="stock-summary"><span>待采购 {items.filter(item=>!item.already_owned&&!item.checked).length} 项 · 已购待入库 {bought} 项</span><button className="outline-action" disabled={busy||!bought} onClick={stock}><Refrigerator/>已购入库</button></div>
             <form className="shopping-add" onSubmit={addCustom}>
               <input
                 value={customName}
+                aria-label="添加食材名称"
                 onChange={(event) => setCustomName(event.target.value)}
                 placeholder="临时添加一种食材"
               />
               <input
                 value={customQuantity}
+                aria-label="添加食材数量"
                 onChange={(event) => setCustomQuantity(event.target.value)}
                 placeholder="数量（可选）"
               />
-              <button disabled={!customName.trim()}>
+              <button disabled={busy||!customName.trim()}>
                 <Plus />
                 添加
               </button>
             </form>
-            {active?.items?.map((item: any) => (
+            {items.map((item: any) => (
               <div
-                className={`shopping-item ${item.checked ? "checked" : ""}`}
+                className={`shopping-item ${item.checked||item.already_owned ? "checked" : ""}`}
                 key={item.id}
               >
                 <button
                   className="check-box"
-                  onClick={() => toggle(item)}
-                  aria-label={item.checked ? "取消勾选" : "标记已完成"}
+                  disabled={busy||item.already_owned} aria-pressed={item.checked||item.already_owned} onClick={() => updateItem(item.id,{checked:!item.checked})}
+                  aria-label={(item.already_owned ? "冰箱已有" : item.checked ? "取消已购" : "标记已购")+item.ingredient_name}
                 >
-                  {item.checked && <Check />}
+                  {(item.checked||item.already_owned) && <Check />}
                 </button>
                 <span>
                   <b>{item.ingredient_name}</b>
-                  <small>{item.already_owned ? "冰箱已有" : "需要采购"}</small>
+                  <small>{item.already_owned ? "冰箱已有" : item.checked ? "已购待入库" : "需要采购"}</small>
                 </span>
                 <input
                   className="shopping-quantity"
-                  defaultValue={item.quantity_text || ""}
-                  onBlur={(event) => updateQuantity(item, event.target.value)}
+                  aria-label={item.ingredient_name+"的采购数量"} disabled={busy || item.already_owned} defaultValue={item.quantity_text || ""}
+                  onBlur={e=>{if(e.target.value!==(item.quantity_text||""))void updateItem(item.id,{quantity_text:e.target.value});}}
                   placeholder="填写数量"
                 />
                 <button
+                  disabled={busy}
                   onClick={() => remove(item)}
                   aria-label={`删除${item.ingredient_name}`}
                 >
@@ -1139,11 +1216,11 @@ export function ShoppingPage() {
   );
 }
 
-export function SavedPlansPage() {
+export function SavedPlansPage({open}: {open: (id:string)=>void}) {
   const [plans, setPlans] = useState<any[]>([]),
-    [detail, setDetail] = useState<any>(null),
     [conversations, setConversations] = useState<any[]>([]),
     [message, setMessage] = useState("");
+  const [loading, setLoading] = useState(true), [error, setError] = useState(""), [attempt, setAttempt] = useState(0);
   const load = () =>
     Promise.all([
       api<any[]>("/api/v1/plans"),
@@ -1153,28 +1230,15 @@ export function SavedPlansPage() {
       setConversations(conversationItems);
     });
   useEffect(() => {
-    void load();
-  }, []);
-  const open = async (id: string) =>
-    setDetail(await api(`/api/v1/plans/${id}`));
-  const planAction = async (action: "copy" | "regenerate") => {
-    if (!detail) return;
-    setMessage(action === "copy" ? "正在复制方案…" : "正在重新生成方案…");
-    try {
-      const created = await api<any>(`/api/v1/plans/${detail.id}/${action}`, { method: "POST" });
-      setDetail(created);
-      setMessage(action === "copy" ? "方案副本已保存" : "新方案已生成并保存");
-      await load();
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "操作失败");
-    }
-  };
+    setLoading(true);
+    setError("");
+    void load().catch(reason=>setError(reason.message || "方案加载失败")).finally(()=>setLoading(false));
+  }, [attempt]);
   const removePlan = async (plan: any) => {
     if (!window.confirm(`确定删除“${plan.title}”吗？已生成的购物清单会继续保留。`)) return;
     setMessage("");
     try {
       await api(`/api/v1/plans/${plan.id}`, { method: "DELETE" });
-      if (detail?.id === plan.id) setDetail(null);
       await load();
       setMessage("方案已删除");
     } catch (reason) {
@@ -1188,7 +1252,7 @@ export function SavedPlansPage() {
         text="保存过的单餐、多日计划都只属于你的账号。"
       />
       {message && <div className="gentle-message" role="status">{message}</div>}
-      {plans.length ? (
+      {loading ? <Loading text="正在整理我的方案"/> : error ? <LoadError message={error} retry={() => setAttempt(n => n + 1)}/> : <>{plans.length ? (
         <div className="saved-plan-grid">
           {plans.map((plan) => (
             <article className="saved-plan product-card" key={plan.id}>
@@ -1216,36 +1280,6 @@ export function SavedPlansPage() {
       ) : (
         <Empty text="还没有保存过的方案" />
       )}
-      {detail && (
-        <section className="plan-detail product-card">
-          <button className="close-inline" onClick={() => setDetail(null)}>
-            <X />
-          </button>
-          <h2>{detail.title}</h2>
-          <p>
-            {detail.start_date} 开始 · 共 {detail.days} 天
-          </p>
-          <div className="plan-actions">
-            <button onClick={() => planAction("copy")}>复制这份计划</button>
-            <button onClick={() => planAction("regenerate")}>重新生成</button>
-            <button className="danger-action" onClick={() => removePlan(detail)}>
-              删除这份方案
-            </button>
-          </div>
-          <div className="plan-detail-meals">
-            {sortMeals(detail.meals).map((meal: any) => (
-              <div key={meal.id}>
-                <b>
-                  {meal.date} · {meal.meal_type}
-                </b>
-                <span>
-                  {meal.menu.map((dish: any) => dish.name).join("、")}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
       <section className="conversation-history product-card">
         <h2>最近对话</h2>
         <p>这里只显示当前账号发起的膳食规划对话。</p>
@@ -1258,26 +1292,18 @@ export function SavedPlansPage() {
             <span>{item.last_message}</span>
           </article>
         )) : <Empty text="还没有对话记录" />}
-      </section>
+      </section></>}
     </div>
   );
 }
 
 export function FavoritesPage({
-  onRecipe,
+  onRecipe, revision,
 }: {
-  onRecipe: (recipeId: string) => void;
+  revision:number; onRecipe: (recipeId: string) => void;
 }) {
-  const [recipes, setRecipes] = useState<MenuItem[] | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    api<MenuItem[]>("/api/v1/me/favorites")
-      .then(setRecipes)
-      .catch((reason) =>
-        setError(reason instanceof Error ? reason.message : "收藏加载失败"),
-      );
-  }, []);
-  if (error) return <Empty text={error} />;
+  const { data: recipes, error, reload } = useUserResource<MenuItem[]>("/api/v1/me/favorites", revision);
+  if (error) return <LoadError message={error} retry={reload}/>;
   if (recipes === null) return <Loading text="正在读取收藏菜谱" />;
   return (
     <div className="product-page">
@@ -1304,13 +1330,12 @@ export function FavoritesPage({
                 }
               >
                 {recipe.image?.url ? (
-                  <img src={recipe.image.url} alt="" loading="lazy" />
+                  <img src={recipe.image.thumbnail_url || recipe.image.url} alt="" loading="lazy" decoding="async" onError={showRecipePlaceholder}/>
                 ) : (
                   <span className="plate" />
                 )}
-                <em>
-                  {recipe.total_time || recipe.estimated_minutes || 0} 分钟
-                </em>
+                {recipe.image?.kind === "illustration" && <span className="recipe-image-label">成品示意图</span>}
+                {Number(recipe.total_time || recipe.estimated_minutes) > 0 && <em><Clock3 aria-hidden="true"/>{recipe.total_time || recipe.estimated_minutes} 分钟</em>}
               </div>
               <div className="library-body">
                 <h2>{recipe.name}</h2>
@@ -1327,7 +1352,7 @@ export function FavoritesPage({
                     {recipe.ingredient_readiness?.summary || "查看适配详情"}
                   </b>
                   <button onClick={() => onRecipe(recipe.recipe_id)}>
-                    查看详情
+                    查看详情<ChevronRight aria-hidden="true"/>
                   </button>
                 </footer>
               </div>
@@ -1342,18 +1367,17 @@ export function FavoritesPage({
 }
 
 export function MyProfilePage() {
-  const [profile, setProfile] = useState<Record<string, any> | null>(null);
+  const { data: profile, error, reload } = useUserResource<Record<string, any>>("/api/v1/me/profile");
+  const [saving, setSaving] = useState(false);
   const [currentPassword, setCurrentPassword] = useState(""),
     [newPassword, setNewPassword] = useState(""),
     [message, setMessage] = useState("");
-  useEffect(() => {
-    api("/api/v1/me/profile").then(setProfile);
-  }, []);
+  if (error) return <LoadError message={error} retry={reload}/>;
   if (!profile) return <Loading text="正在读取健康档案" />;
   const fields = [
-    ["性别", profile.性别],
-    ["年龄", `${profile.年龄} 岁`],
-    ["身体质量指数", profile.BMI],
+    ["性别", profile.性别 || "未记录"],
+    ["年龄", profile.年龄 != null ? `${profile.年龄} 岁` : "未记录"],
+    ["身体质量指数", profile.BMI ?? "未记录"],
     ["劳动强度", profile.劳动强度 || "未记录"],
     ["健康状态", (profile.特殊人群 || []).join("、") || "普通健康"],
     ["过敏食材", (profile.过敏食材 || []).join("、") || "无"],
@@ -1362,6 +1386,8 @@ export function MyProfilePage() {
   ];
   const changePassword = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saving) return;
+    setSaving(true);
     setMessage("");
     try {
       const result = await api<any>("/api/v1/me/password", {
@@ -1376,6 +1402,7 @@ export function MyProfilePage() {
       setTimeout(() => location.reload(), 900);
     } catch (reason) {
       setMessage(reason instanceof Error ? reason.message : "密码修改失败");
+      setSaving(false);
     }
   };
   return (
@@ -1427,7 +1454,7 @@ export function MyProfilePage() {
             placeholder="至少 10 个字符"
           />
         </label>
-        <button disabled={!currentPassword || newPassword.length < 10}>
+        <button disabled={saving || !currentPassword || newPassword.length < 10}>
           <Save />
           更新密码
         </button>
@@ -1437,184 +1464,7 @@ export function MyProfilePage() {
   );
 }
 
-function LineTrend({ values }: { values: any[] }) {
-  const max = Math.max(1, ...values.map((item) => Number(item.count)));
-  const points = values
-    .map(
-      (item, index) =>
-        `${24 + index * (552 / Math.max(1, values.length - 1))},${170 - (Number(item.count) / max) * 126}`,
-    )
-    .join(" ");
-  return (
-    <div className="chart-wrap">
-      <svg viewBox="0 0 600 200" role="img" aria-label="规划请求趋势折线图">
-        <title>规划请求趋势</title>
-        <path
-          className="chart-grid-line"
-          d="M24 170H576M24 107H576M24 44H576"
-        />
-        <polyline className="trend-line" points={points} />
-        {values.map((item, index) => (
-          <circle
-            key={item.date}
-            cx={24 + index * (552 / Math.max(1, values.length - 1))}
-            cy={170 - (Number(item.count) / max) * 126}
-            r="5"
-          >
-            <title>
-              {item.date}：{item.count} 次
-            </title>
-          </circle>
-        ))}
-      </svg>
-      <div className="chart-axis">
-        <span>{values[0]?.date?.slice(5)}</span>
-        <span>{values.at(-1)?.date?.slice(5)}</span>
-      </div>
-    </div>
-  );
-}
-
-function Donut({ values }: { values: any[] }) {
-  const total = values.reduce((sum, item) => sum + Number(item.value), 0);
-  let used = 0;
-  const colors = [
-    "#0f6b57",
-    "#c9823c",
-    "#6ca78f",
-    "#e0b55d",
-    "#7f978e",
-    "#b65f4b",
-  ];
-  const gradient = total
-    ? values
-        .slice(0, 6)
-        .map((item, index) => {
-          const start = (used / total) * 360;
-          used += Number(item.value);
-          return `${colors[index]} ${start}deg ${(used / total) * 360}deg`;
-        })
-        .join(",")
-    : "#e7e2d8 0deg 360deg";
-  return (
-    <div className="donut-layout">
-      <div
-        className="donut"
-        style={{ background: `conic-gradient(${gradient})` }}
-        role="img"
-        aria-label="健康需求分布饼图"
-      >
-        <span>
-          <b>{total || "—"}</b>
-          <small>档案标签</small>
-        </span>
-      </div>
-      <div className="donut-legend">
-        {values.slice(0, 6).map((item, index) => (
-          <div key={item.name}>
-            <i style={{ background: colors[index] }} />
-            <span>{item.name}</span>
-            <b>{item.value}</b>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function Bars({ values }: { values: any[] }) {
-  const max = Math.max(1, ...values.map((item) => Number(item.count)));
-  return (
-    <div className="bar-list" role="img" aria-label="热门菜谱柱状图">
-      {values.length ? (
-        values.map((item, index) => (
-          <div key={item.recipe_id}>
-            <span>{index + 1}</span>
-            <b>{item.name}</b>
-            <i>
-              <em style={{ width: `${(Number(item.count) / max) * 100}%` }} />
-            </i>
-            <strong>{item.count}</strong>
-          </div>
-        ))
-      ) : (
-        <Empty text="暂无足够点击与推荐数据" />
-      )}
-    </div>
-  );
-}
-
-export function AdminDashboardPage() {
-  const [days, setDays] = useState(7),
-    [data, setData] = useState<any>(null),
-    [healthData, setHealthData] = useState<any>(null);
-  useEffect(() => {
-    Promise.all([
-      api(`/api/v1/admin/dashboard?days=${days}`),
-      api("/api/v1/admin/health-dashboard").catch(() => null),
-    ]).then(([dashboard, health]) => { setData(dashboard); setHealthData(health); });
-  }, [days]);
-  if (!data) return <Loading text="正在汇总真实运营数据" />;
-  const cards = [
-    ["用户总数", data.users_total],
-    ["菜谱总数", data.recipes_total],
-    ["今日规划", data.planning_today],
-    ["今日对话", data.conversations_today],
-    ["图谱节点", data.knowledge_graph_nodes ?? "未连接"],
-    ["系统状态", data.system_health],
-    ["健康报告", healthData?.reports_total ?? 0],
-    ["待用户确认", healthData?.reports_pending_confirmation ?? 0],
-  ];
-  return (
-    <div className="product-page admin-page">
-      <PageIntro
-        title="仪表盘"
-        text="只呈现系统真实记录；没有历史数据的指标会明确显示为空。"
-        action={
-          <div className="period-switch">
-            <button
-              className={days === 7 ? "active" : ""}
-              onClick={() => setDays(7)}
-            >
-              近 7 天
-            </button>
-            <button
-              className={days === 30 ? "active" : ""}
-              onClick={() => setDays(30)}
-            >
-              近 30 天
-            </button>
-          </div>
-        }
-      />
-      <div className="admin-stat-grid">
-        {cards.map(([label, value]) => (
-          <article className="product-card" key={String(label)}>
-            <span>{label}</span>
-            <strong>{String(value)}</strong>
-          </article>
-        ))}
-      </div>
-      <div className="admin-chart-grid">
-        <article className="product-card chart-wide">
-          <h2>规划请求趋势</h2>
-          <p>来自实际推荐日志</p>
-          <LineTrend values={data.recommendation_trend} />
-        </article>
-        <article className="product-card">
-          <h2>健康需求分布</h2>
-          <p>来自现有健康档案</p>
-          <Donut values={data.health_need_distribution} />
-        </article>
-        <article className="product-card">
-          <h2>热门菜谱</h2>
-          <p>综合真实推荐与点击</p>
-          <Bars values={data.popular_recipes} />
-        </article>
-      </div>
-    </div>
-  );
-}
+export { AdminDashboardPage } from "./AdminDashboard";
 
 export function AdminHealthRulesPage() {
   const [items, setItems] = useState<any[]>([]),
@@ -1647,38 +1497,99 @@ export function AdminHealthRulesPage() {
   return <div className="product-page admin-page health-rule-admin">
     <PageIntro title="健康知识规则" text="只有已审核且启用的规则会进入膳食决策；此处不展示任何个人体检报告。" />
     {message && <p className="inline-feedback">{message}</p>}
-    <div className="health-rule-list">{items.map((item) => <article className="product-card" key={item.id}>
+    <div className="health-rule-list">{!items.length && !message && <Empty text="暂无健康规则" />}{items.map((item) => <article className="product-card" key={item.id}>
       <header><div><span>{item.metric_code || item.goal_code || "通用规则"}</span><h2>{item.title}</h2></div><em className={item.active && item.review_status === "APPROVED" ? "enabled" : "disabled"}>{item.active ? "已启用" : "已停用"}</em></header>
       <p>{item.applicable_population || "未填写适用人群"}</p>
       <dl><div><dt>来源机构</dt><dd>{item.source_organization}</dd></div><div><dt>来源文件</dt><dd>{item.source_document}</dd></div><div><dt>版本</dt><dd>{item.source_version || "—"}</dd></div><div><dt>优先级</dt><dd>{item.priority}</dd></div></dl>
-      <footer><a href={item.source_url} target="_blank" rel="noreferrer">查看依据</a><select aria-label={`${item.title}审核状态`} value={item.review_status} onChange={(event) => update(item, { review_status: event.target.value })}><option value="PENDING">待审核</option><option value="APPROVED">已审核</option><option value="REJECTED">已驳回</option></select><button onClick={() => update(item, { active: !item.active })}>{item.active ? "停用" : "启用"}</button></footer>
+      <footer>{item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer">查看依据</a>}<select aria-label={`${item.title}审核状态`} value={item.review_status} onChange={(event) => update(item, { review_status: event.target.value })}><option value="PENDING">待审核</option><option value="APPROVED">已审核</option><option value="REJECTED">已驳回</option></select><button onClick={() => update(item, { active: !item.active })}>{item.active ? "停用" : "启用"}</button></footer>
     </article>)}</div>
   </div>;
 }
 
+function useAdminTable(resource: string, limit: number) {
+  const [page, setPage] = useState(0);
+  const [filter, setFilter] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{
+    key: string; items: any[]; total: number; error: string;
+  }>();
+  const url = `/api/v1/admin/${resource}?offset=${page * limit}&limit=${limit}&q=${encodeURIComponent(filter)}`;
+  const key = `${url}#${revision}`;
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{items: any[]; total: number}>(url, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setResult({ ...data, key, error: "" }); })
+      .catch(reason => {
+        if (!controller.signal.aborted) setResult({ key, items: [], total: 0,
+          error: reason instanceof Error ? reason.message : "数据读取失败" });
+      });
+    return () => controller.abort();
+  }, [url, key]);
+  const load = () => setRevision(value => value + 1);
+  const search = (value: string) => {
+    setFilter(value.trim());
+    setPage(0);
+    load();
+  };
+  const loading = result?.key !== key;
+  return { data: loading || !result ? {items: [], total: 0, error: ""} : result,
+    page, setPage, load, search, loading, limit };
+}
+
+function AdminTableNote({loading, error, empty, retry}: {
+  loading: boolean; error: string; empty: string; retry: () => void;
+}) {
+  return <div className="admin-table-note" role="status">
+    {loading ? "正在读取…" : error || empty}
+    {error && <button className="outline-action" onClick={retry}>重试</button>}
+  </div>;
+}
+
+function AdminPagination({page, setPage, total, limit, unit}: {
+  page: number; setPage: (page: number) => void; total: number; limit: number; unit: string;
+}) {
+  return <footer className="table-pages">
+    <button disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
+    <span>第 {page + 1} 页 · 共 {total} {unit}</span>
+    <button disabled={(page + 1) * limit >= total} onClick={() => setPage(page + 1)}>下一页</button>
+  </footer>;
+}
+
 export function AdminUsersPage() {
-  const [data, setData] = useState<any>({ items: [] }),
-    [query, setQuery] = useState(""),
+  const { data, page, setPage, search, load, loading, limit } = useAdminTable("users", 20);
+  const [query, setQuery] = useState(""),
     [creating, setCreating] = useState(false),
     [resetting, setResetting] = useState<any>(null),
     [message, setMessage] = useState("");
   const [username, setUsername] = useState(""),
     [password, setPassword] = useState(""),
-    [role, setRole] = useState("USER"),
-    [profileId, setProfileId] = useState("");
-  const load = () =>
-    api(`/api/v1/admin/users?q=${encodeURIComponent(query)}`).then(setData);
+    [role, setRole] = useState("USER");
+  const [newPassword, setNewPassword] = useState("");
+  const [resetError, setResetError] = useState("");
+  const resetDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    void load();
-  }, []);
+    if (!resetting) return;
+    const dialog = resetDialog.current;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    document.body.classList.add("modal-open");
+    return () => {
+      dialog?.close();
+      document.body.classList.remove("modal-open");
+      trigger?.focus();
+    };
+  }, [resetting]);
   const toggle = async (item: any) => {
-    await api(`/api/v1/admin/users/${item.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        status: item.status === "ACTIVE" ? "DISABLED" : "ACTIVE",
-      }),
-    });
-    load();
+    try {
+      await api(`/api/v1/admin/users/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: item.status === "ACTIVE" ? "DISABLED" : "ACTIVE" }),
+      });
+      setMessage("账号状态已更新");
+      load();
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "更新失败");
+    }
   };
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1690,12 +1601,10 @@ export function AdminUsersPage() {
           username,
           password,
           role,
-          profile_id: profileId || null,
         }),
       });
       setUsername("");
       setPassword("");
-      setProfileId("");
       setCreating(false);
       setMessage("账号已创建");
       load();
@@ -1708,13 +1617,13 @@ export function AdminUsersPage() {
     try {
       await api(`/api/v1/admin/users/${resetting.id}/reset-password`, {
         method: "POST",
-        body: JSON.stringify({ new_password: password }),
+        body: JSON.stringify({ new_password: newPassword }),
       });
       setMessage(`已重置 ${resetting.username} 的密码`);
-      setPassword("");
+      setNewPassword("");
       setResetting(null);
     } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "重置失败");
+      setResetError(reason instanceof Error ? reason.message : "重置失败");
     }
   };
   return (
@@ -1725,10 +1634,11 @@ export function AdminUsersPage() {
         action={
           <button
             className="outline-action"
+            aria-expanded={creating}
             onClick={() => setCreating(!creating)}
           >
             <Plus />
-            新建账号
+            {creating ? "收起表单" : "新建账号"}
           </button>
         }
       />
@@ -1761,37 +1671,29 @@ export function AdminUsersPage() {
               <option value="ADMIN">管理员</option>
             </select>
           </label>
-          <label>
-            <span>关联档案编号</span>
-            <input
-              value={profileId}
-              onChange={(event) => setProfileId(event.target.value)}
-              placeholder="管理员可留空"
-            />
-          </label>
           <button disabled={username.length < 3 || password.length < 10}>
             <Plus />
             创建
           </button>
         </form>
       )}
-      <div className="admin-toolbar product-card">
+      <form className="admin-toolbar product-card" onSubmit={event => { event.preventDefault(); search(query); }}>
         <label>
           <Search />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && load()}
+            aria-label="搜索账号"
             placeholder="搜索账号"
           />
         </label>
-        <button onClick={load}>搜索</button>
-      </div>
-      <div className="admin-table product-card">
+        <button>搜索</button>
+      </form>
+      <div className="admin-table users-admin product-card">
         <div className="admin-table-head">
           <span>账号</span>
           <span>角色</span>
-          <span>档案</span>
+          <span>创建日期</span>
           <span>状态</span>
           <span>操作</span>
         </div>
@@ -1799,29 +1701,34 @@ export function AdminUsersPage() {
           <div className="admin-table-row" key={item.id}>
             <b>{item.username}</b>
             <span>{item.role === "ADMIN" ? "管理员" : "普通用户"}</span>
-            <span>{item.profile_id ? `档案 ${item.profile_id}` : "—"}</span>
+            <span>{item.created_at.slice(0, 10)}</span>
             <em className={item.status === "ACTIVE" ? "good" : "muted"}>
               {item.status === "ACTIVE" ? "正常" : "已停用"}
             </em>
             <div className="table-actions">
-              <button
+              {item.role === "ADMIN" && <button
                 onClick={() => {
                   setResetting(item);
-                  setPassword("");
+                  setNewPassword("");
+                  setResetError("");
                 }}
               >
                 重置密码
-              </button>
+              </button>}
               <button onClick={() => toggle(item)}>
                 {item.status === "ACTIVE" ? "停用" : "启用"}
               </button>
             </div>
           </div>
         ))}
+        {!data.items.length && <AdminTableNote loading={loading} error={data.error} empty="没有找到匹配的账号" retry={load} />}
+        {!loading && !data.error && <AdminPagination {...{page, setPage, limit}} total={data.total} unit="个账号" />}
       </div>
-      {resetting && (
-        <div
-          className="editor-backdrop"
+      {resetting && createPortal(
+        <dialog ref={resetDialog}
+          aria-labelledby="password-reset-title"
+          onCancel={() => setResetting(null)}
+          className="admin-password-dialog"
           onMouseDown={(event) =>
             event.target === event.currentTarget && setResetting(null)
           }
@@ -1833,24 +1740,28 @@ export function AdminUsersPage() {
             <button
               type="button"
               className="modal-close"
+              aria-label="关闭重置密码"
               onClick={() => setResetting(null)}
             >
               <X />
             </button>
             <KeyRound />
-            <h2>重置 {resetting.username} 的密码</h2>
+            <h2 id="password-reset-title">重置 {resetting.username} 的密码</h2>
             <p>保存后该账号的所有现有会话都会失效。</p>
             <input
               autoFocus
               type="password"
               minLength={10}
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
+              autoComplete="new-password"
+              aria-label="新密码"
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
               placeholder="输入至少 10 个字符的新密码"
             />
-            <button disabled={password.length < 10}>确认重置</button>
+            {resetError && <p className="form-error" role="alert">{resetError}</p>}
+            <button disabled={newPassword.length < 10}>确认重置</button>
           </form>
-        </div>
+        </dialog>, document.body,
       )}
     </div>
   );
@@ -1861,15 +1772,13 @@ export function AdminRecipesPage({
 }: {
   onRecipe: (id: string) => void;
 }) {
-  const [data, setData] = useState<any>({ items: [] }),
-    [query, setQuery] = useState(""),
-    [page, setPage] = useState(0);
+  const {data, page, setPage, search, load, loading, limit} = useAdminTable("recipes", 20);
+  const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<any>(null),
-    [creating, setCreating] = useState<any>(null),
     [message, setMessage] = useState("");
   const editorRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
-    if (!editing && !creating) return;
+    if (!editing) return;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.classList.add("modal-open");
     const frame = requestAnimationFrame(() => editorRef.current?.querySelector<HTMLElement>("textarea, input, button")?.focus());
@@ -1878,8 +1787,8 @@ export function AdminRecipesPage({
       document.body.classList.remove("modal-open");
       previousFocus?.focus();
     };
-  }, [editing?.recipe_id, Boolean(creating)]);
-  const closeEditor = () => { setEditing(null); setCreating(null); };
+  }, [editing?.recipe_id]);
+  const closeEditor = () => setEditing(null);
   const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault(); closeEditor(); return;
@@ -1896,19 +1805,14 @@ export function AdminRecipesPage({
       event.preventDefault(); first.focus();
     }
   };
-  const load = () =>
-    api(
-      `/api/v1/admin/recipes?q=${encodeURIComponent(query)}&offset=${page * 20}&limit=20`,
-    ).then(setData);
-  useEffect(() => {
-    void load();
-  }, [page]);
   const toggle = async (item: any) => {
-    await api(`/api/v1/admin/recipes/${item.recipe_id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ active: !item.active }),
-    });
-    load();
+    try {
+      await api(`/api/v1/admin/recipes/${item.recipe_id}`, {
+        method: "PATCH", body: JSON.stringify({ active: !item.active }),
+      });
+      setMessage("推荐状态已更新");
+      load();
+    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "更新失败"); }
   };
   const refreshIndex = async () => {
     setMessage("正在刷新检索索引…");
@@ -1975,85 +1879,40 @@ export function AdminRecipesPage({
   const imageUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file || !editing) return;
-    const contentBase64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-    const value = await api<any>(
-      `/api/v1/admin/recipes/${editing.recipe_id}/image`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          content_base64: contentBase64,
-          content_type: file.type,
-        }),
-      },
-    );
-    setEditing({ ...editing, image: value.image });
-    setMessage("图片已保存到项目本地目录");
-  };
-  const createRecipe = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!creating?.name?.trim() || !creating?.ingredients?.trim()) return;
     try {
-      await api("/api/v1/admin/imports", {
+      const contentBase64 = await fileToBase64(file);
+      const value = await api<any>(`/api/v1/admin/recipes/${editing.recipe_id}/image`, {
         method: "POST",
-        body: JSON.stringify({
-          filename: `manual-${Date.now()}.json`,
-          content: JSON.stringify({
-            名称: creating.name.trim(),
-            食材清单: creating.ingredients.trim(),
-            烹饪步骤: creating.steps?.trim() || "",
-            标签: creating.labels?.trim() || "",
-          }),
-        }),
+        body: JSON.stringify({content_base64: contentBase64, content_type: file.type}),
       });
-      setCreating(null);
-      setMessage("新菜谱已进入待审核区，审核通过后才会参与推荐");
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "新建菜谱失败");
-    }
+      setEditing((current: any) => current?.recipe_id === editing.recipe_id ? { ...current, image: value.image } : current);
+      setMessage("菜谱图片已更新");
+    } catch (reason) { setMessage(reason instanceof Error ? reason.message : "图片上传失败"); }
   };
   return (
     <div className="product-page admin-page">
       <PageIntro
         title="菜谱管理"
-        text="原始菜谱保持只读；这里维护扩展字段、审核状态和推荐启停。"
+        text="查看来源记录，维护菜品介绍、营养标签和推荐状态。"
         action={
-          <div className="page-actions">
-            <button
-              className="outline-action"
-              onClick={() => setCreating({ name: "", ingredients: "", steps: "", labels: "" })}
-            >
-              <Plus />新增菜谱
-            </button>
-            <button className="outline-action" onClick={refreshIndex}>
-              <Search />刷新检索索引
-            </button>
-          </div>
+          <button className="outline-action" onClick={refreshIndex}>
+            <Search />刷新检索索引
+          </button>
         }
       />
-      <div className="admin-toolbar product-card">
+      <form className="admin-toolbar product-card" onSubmit={event => { event.preventDefault(); search(query); }}>
         <label>
           <Search />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="搜索菜名、食材或标签"
             placeholder="搜索菜名、食材或标签"
           />
         </label>
-        <button
-          onClick={() => {
-            setPage(0);
-            load();
-          }}
-        >
-          搜索
-        </button>
-      </div>
-      {message && <div className="gentle-message">{message}</div>}
+        <button>搜索</button>
+      </form>
+      {message && !editing && <div className="gentle-message" role="status">{message}</div>}
       <div className="admin-table recipes-admin product-card">
         <div className="admin-table-head">
           <span>菜谱</span>
@@ -2068,7 +1927,7 @@ export function AdminRecipesPage({
               className="recipe-admin-name"
               onClick={() => onRecipe(item.recipe_id)}
             >
-              <img src={item.image?.url} alt="" />
+              <img src={item.image?.thumbnail_url || item.image?.url} alt="" loading="lazy" onError={showRecipePlaceholder}/>
               <span>
                 <b>{item.name}</b>
                 <small>{item.estimated_minutes} 分钟</small>
@@ -2085,30 +1944,15 @@ export function AdminRecipesPage({
               {item.active ? "参与推荐" : "已停用"}
             </em>
             <div className="table-actions">
-              <button onClick={() => startEdit(item)}>编辑</button>
+              <button onClick={() => { setMessage(""); startEdit(item); }}>编辑</button>
               <button onClick={() => toggle(item)}>
                 {item.active ? "停用" : "启用"}
               </button>
             </div>
           </div>
         ))}
-        <footer className="table-pages">
-          <button
-            disabled={page === 0}
-            onClick={() => setPage((value) => value - 1)}
-          >
-            上一页
-          </button>
-          <span>
-            第 {page + 1} 页 · 共 {data.total} 道
-          </span>
-          <button
-            disabled={(page + 1) * 20 >= data.total}
-            onClick={() => setPage((value) => value + 1)}
-          >
-            下一页
-          </button>
-        </footer>
+        {!data.items.length && <AdminTableNote loading={loading} error={data.error} empty="没有找到匹配的菜谱" retry={load} />}
+        {!loading && !data.error && <AdminPagination {...{page, setPage, limit}} total={data.total} unit="道" />}
       </div>
       {editing && createPortal(
         <div
@@ -2184,6 +2028,7 @@ export function AdminRecipesPage({
                 </label>
               ))}
             </div>
+            {message && <p role="status" className="gentle-message">{message}</p>}
             <footer>
               <button type="button" onClick={closeEditor}>
                 取消
@@ -2197,82 +2042,17 @@ export function AdminRecipesPage({
         </div>,
         document.body,
       )}
-      {creating && createPortal(
-        <div
-          className="editor-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="recipe-create-title"
-          onKeyDown={handleEditorKeyDown}
-          onMouseDown={(event) =>
-            event.target === event.currentTarget && closeEditor()
-          }
-        >
-          <form ref={editorRef} className="recipe-editor product-card" onSubmit={createRecipe}>
-            <button type="button" className="modal-close" onClick={closeEditor} aria-label="关闭新增菜谱">
-              <X />
-            </button>
-            <h2 id="recipe-create-title">新增菜谱</h2>
-            <p>提交后先进入审核区，不会直接参与正式推荐。</p>
-            <div className="editor-fields">
-              <label>
-                <span>菜名</span>
-                <input
-                  required
-                  value={creating.name}
-                  onChange={(event) =>
-                    setCreating({ ...creating, name: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                <span>标签</span>
-                <input
-                  value={creating.labels}
-                  onChange={(event) =>
-                    setCreating({ ...creating, labels: event.target.value })
-                  }
-                  placeholder="例如：晚餐、家常、清淡"
-                />
-              </label>
-              <label className="editor-wide">
-                <span>食材清单</span>
-                <textarea
-                  required
-                  value={creating.ingredients}
-                  onChange={(event) =>
-                    setCreating({ ...creating, ingredients: event.target.value })
-                  }
-                  placeholder="例如：番茄、鸡蛋、葱"
-                />
-              </label>
-              <label className="editor-wide">
-                <span>烹饪步骤</span>
-                <textarea
-                  value={creating.steps}
-                  onChange={(event) =>
-                    setCreating({ ...creating, steps: event.target.value })
-                  }
-                />
-              </label>
-            </div>
-            <button className="primary-wide"><Save />提交审核</button>
-          </form>
-        </div>,
-        document.body,
-      )}
+
     </div>
   );
 }
 
 export function AdminLogsPage() {
-  const [data, setData] = useState<any>(null),
-    [page, setPage] = useState(0);
-  useEffect(() => {
-    api(`/api/v1/admin/logs?offset=${page * 50}&limit=50`).then(setData);
-  }, [page]);
-  if (!data) return <Loading text="正在读取操作日志" />;
+  const {data, page, setPage, load, loading, limit} = useAdminTable("logs", 50);
   const actionLabels: Record<string, string> = {
+    UPDATE_HEALTH_RULE: "更新健康规则",
+    UPDATE_SCENARIO: "更新膳食场景",
+    UPDATE_APPLIANCE: "更新厨电设备",
     CREATE_USER: "创建用户",
     RESET_USER_PASSWORD: "重置用户密码",
     UPDATE_USER: "修改用户",
@@ -2284,6 +2064,10 @@ export function AdminLogsPage() {
     REVIEW_IMPORT_REJECTED: "拒绝导入审核",
     REFRESH_VECTOR_INDEX: "刷新检索索引",
     SYNC_NEO4J: "同步知识图谱",
+  };
+  const targetLabels: Record<string, string> = {
+    user: "用户账号", user_account: "用户账号", recipe: "菜谱", appliance: "厨电设备", dietary_scenario: "膳食场景",
+    profile: "健康档案", health_rule: "健康规则", vector_index: "检索索引", import_batch: "导入批次", knowledge_graph: "知识图谱",
   };
   return (
     <div className="product-page admin-page">
@@ -2301,155 +2085,19 @@ export function AdminLogsPage() {
         </div>
         {data.items.map((item: any) => (
           <div className="admin-table-row" key={item.id}>
-            <span>{new Date(item.created_at).toLocaleString("zh-CN")}</span>
-            <b>{item.admin_user_id}</b>
-            <span>
+            <span data-label="时间">{new Date(item.created_at).toLocaleString("zh-CN")}</span>
+            <b data-label="管理员">{item.admin_user_id}</b>
+            <span data-label="操作">
               <Activity />
               {actionLabels[item.action] || item.action}
             </span>
-            <span>{item.target_type}</span>
-            <span>{item.target_id || "—"}</span>
+            <span data-label="对象">{targetLabels[item.target_type] || item.target_type}</span>
+            <span data-label="编号">{item.target_id || "—"}</span>
           </div>
         ))}
-        <footer className="table-pages">
-          <button
-            disabled={page === 0}
-            onClick={() => setPage((value) => value - 1)}
-          >
-            上一页
-          </button>
-          <span>
-            第 {page + 1} 页 · 共 {data.total} 条
-          </span>
-          <button
-            disabled={(page + 1) * 50 >= data.total}
-            onClick={() => setPage((value) => value + 1)}
-          >
-            下一页
-          </button>
-        </footer>
+        {!data.items.length && <AdminTableNote loading={loading} error={data.error} empty="暂无操作日志" retry={load} />}
+        {!loading && !data.error && <AdminPagination {...{page, setPage, limit}} total={data.total} unit="条" />}
       </div>
-    </div>
-  );
-}
-
-export function AdminImportsPage() {
-  const [batches, setBatches] = useState<any[]>([]),
-    [detail, setDetail] = useState<any>(null),
-    [uploading, setUploading] = useState(false),
-    [message, setMessage] = useState("");
-  const load = () => api<any[]>("/api/v1/admin/imports").then(setBatches);
-  useEffect(() => {
-    void load();
-  }, []);
-  const upload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (file.size > 2_000_000) {
-      setMessage("导入文件不能超过 2MB");
-      event.target.value = "";
-      return;
-    }
-    setUploading(true);
-    setMessage("");
-    try {
-      await api("/api/v1/admin/imports", {
-        method: "POST",
-        body: JSON.stringify({
-          filename: file.name,
-          content: await file.text(),
-        }),
-      });
-      setMessage("文件已进入待审核区");
-      load();
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "导入失败");
-    } finally {
-      setUploading(false);
-      event.target.value = "";
-    }
-  };
-  const open = async (id: string) =>
-    setDetail(await api(`/api/v1/admin/imports/${id}`));
-  const review = async (id: string, status: "APPROVED" | "REJECTED") => {
-    await api(`/api/v1/admin/import-items/${id}/review`, {
-      method: "POST",
-      body: JSON.stringify({ status }),
-    });
-    if (detail) open(detail.id);
-    load();
-  };
-  return (
-    <div className="product-page admin-page">
-      <PageIntro
-        title="外部数据导入"
-        text="CSV 和 JSON 会依次经过清洗、查重与人工审核，审核前不会进入正式推荐。"
-        action={
-          <label className="upload-button">
-            <Upload />
-            {uploading ? "正在校验" : "选择文件"}
-            <input type="file" accept=".csv,.json" onChange={upload} />
-          </label>
-        }
-      />
-      {message && <div className="gentle-message">{message}</div>}
-      <div className="import-grid">
-        {batches.map((batch) => (
-          <button
-            className="import-batch product-card"
-            onClick={() => open(batch.id)}
-            key={batch.id}
-          >
-            <PackageCheck />
-            <span>
-              <b>{batch.filename}</b>
-              <small>
-                {batch.total_records} 条 ·{" "}
-                {batch.status === "PENDING" ? "待审核" : "已完成"}
-              </small>
-            </span>
-            <ArrowRight />
-          </button>
-        ))}
-      </div>
-      {!batches.length && <Empty text="还没有外部导入批次" />}
-      {detail && (
-        <section className="import-detail product-card">
-          <button className="close-inline" onClick={() => setDetail(null)}>
-            <X />
-          </button>
-          <h2>{detail.filename}</h2>
-          {detail.items.map((item: any) => (
-            <div className="import-record" key={item.id}>
-              <span>
-                <b>{item.normalized_data.名称}</b>
-                <small>
-                  {item.duplicate_recipe_id ? "发现同名菜谱" : "未发现同名菜谱"}
-                </small>
-              </span>
-              <em>
-                {item.review_status === "PENDING"
-                  ? "待审核"
-                  : item.review_status === "APPROVED"
-                    ? "已通过"
-                    : "已拒绝"}
-              </em>
-              {item.review_status === "PENDING" && (
-                <div>
-                  <button onClick={() => review(item.id, "APPROVED")}>
-                    <Check />
-                    通过
-                  </button>
-                  <button onClick={() => review(item.id, "REJECTED")}>
-                    <X />
-                    拒绝
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </section>
-      )}
     </div>
   );
 }
@@ -2519,9 +2167,9 @@ export function AdminScenariosPage() {
               </div>
             </dl>
             <footer>
-              <a href={item.source_url || "#"} target="_blank" rel="noreferrer">
+              {item.source_url ? <a href={item.source_url} target="_blank" rel="noreferrer">
                 {item.source_document || "查看依据"}
-              </a>
+              </a> : <span className="scenario-source">{item.source_document || "暂无来源说明"}</span>}
               <button onClick={() => update(item, { active: !item.active })}>
                 {item.active ? "停用" : "启用"}
               </button>
@@ -2533,239 +2181,111 @@ export function AdminScenariosPage() {
   );
 }
 
-export function AdminGraphPage() {
-  const [status, setStatus] = useState<any>(null),
-    [graph, setGraph] = useState<any>(null),
-    [query, setQuery] = useState(""),
-    [busy, setBusy] = useState(false),
-    [message, setMessage] = useState("");
-  const loadStatus = () =>
-    api<any>("/api/v1/knowledge-graph/status")
-      .then(setStatus)
-      .catch((reason) => setMessage(reason instanceof Error ? reason.message : "图谱状态读取失败"));
-  const explore = async () => {
-    setBusy(true);
-    setMessage("");
-    try {
-      setGraph(await api<any>(`/api/v1/knowledge-graph?query=${encodeURIComponent(query)}&recipe_limit=8&edge_limit=40`));
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "图谱查询失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const sync = async () => {
-    setBusy(true);
-    setMessage("正在从菜谱库增量同步图谱…");
-    try {
-      const value = await api<any>("/api/v1/knowledge-graph/sync", { method: "POST" });
-      setMessage(`同步完成：${value.recipes ?? "—"} 道菜谱，${value.nodes ?? "—"} 个节点。`);
-      await loadStatus();
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "同步失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-  useEffect(() => {
-    void loadStatus();
-  }, []);
-  return (
-    <div className="product-page admin-page">
-      <PageIntro
-        title="知识图谱管理"
-        text="查看图数据库连接与规模、按菜谱探索局部关系网络、从菜谱库增量同步；图谱数据由结构化字段生成，可反查。"
-      />
-      {message && <p className="inline-feedback">{message}</p>}
-      <section className="product-card">
-        <header>
-          <div>
-            <span>Neo4j</span>
-            <h2>{status?.connected ? "已连接" : status?.fallback ? "未连接（本地降级）" : status ? "未连接" : "读取中"}</h2>
-          </div>
-          <button onClick={sync} disabled={busy}>
-            {busy ? "处理中" : "增量同步"}
-          </button>
-        </header>
-        <dl>
-          <div><dt>{status?.fallback ? "菜谱库（本地）" : "菜谱节点"}</dt><dd>{status?.recipes ?? "—"}</dd></div>
-          <div><dt>{status?.fallback ? "用户档案（本地）" : "用户档案"}</dt><dd>{status?.users ?? "—"}</dd></div>
-          <div><dt>节点总数</dt><dd>{status?.fallback ? "—" : status?.nodes ?? "—"}</dd></div>
-          <div><dt>关系总数</dt><dd>{status?.fallback ? "—" : status?.relationships ?? "—"}</dd></div>
-        </dl>
-        <p>{status?.message || "正在获取图数据库状态"}</p>
-      </section>
-      <section className="product-card">
-        <header>
-          <div>
-            <span>局部关系网络</span>
-            <h2>按菜谱或食材探索</h2>
-          </div>
-        </header>
-        <div className="plan-builder">
-          <label className="plan-query">
-            <span>关键词</span>
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="如 三文鱼、西兰花、清蒸"
-            />
-          </label>
-          <button onClick={explore} disabled={busy}>
-            探索图谱
-          </button>
-        </div>
-        {graph && (
-          <p>
-            命中 {graph.nodes?.length || 0} 个节点、{graph.edges?.length || 0} 条关系：
-            {(graph.nodes || []).slice(0, 12).map((node: any) => node.label || node.name).filter(Boolean).join("、")}
-          </p>
-        )}
-      </section>
-    </div>
-  );
-}
-
-export function AdminAppliancesPage() {
-  const [items, setItems] = useState<any[]>([]),
-    [loading, setLoading] = useState(true),
-    [message, setMessage] = useState("");
-  const load = () => {
-    setLoading(true);
-    api<any>("/api/v1/admin/appliances")
-      .then((value) => setItems(value.items || []))
-      .catch((reason) => setMessage(reason instanceof Error ? reason.message : "厨电读取失败"))
-      .finally(() => setLoading(false));
-  };
-  useEffect(load, []);
-  const toggle = async (item: any) => {
-    setMessage("");
-    try {
-      const updated = await api<any>(`/api/v1/admin/appliances/${item.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: item.status === "AVAILABLE" ? "INACTIVE" : "AVAILABLE" }),
-      });
-      setItems((current) => current.map((row) => (row.id === item.id ? { ...row, ...updated } : row)));
-      setMessage(`${updated.display_name || updated.category} 状态已更新。`);
-    } catch (reason) {
-      setMessage(reason instanceof Error ? reason.message : "更新失败");
-    }
-  };
-  if (loading) return <Loading text="正在读取厨电设备" />;
-  return (
-    <div className="product-page admin-page">
-      <PageIntro
-        title="厨电设备"
-        text="按家庭汇总已登记厨电，维护登记与启停状态；本系统仅给出设备与火候适配建议，不会远程控制厨电。"
-      />
-      {message && <p className="inline-feedback">{message}</p>}
-      <div className="health-rule-list">
-        {items.map((item) => (
-          <article className="product-card" key={item.id}>
-            <header>
-              <div>
-                <span>{item.household_name || "未关联家庭"}</span>
-                <h2>{item.display_name || item.category}</h2>
-              </div>
-              <em className={item.status === "AVAILABLE" ? "enabled" : "disabled"}>
-                {item.status === "AVAILABLE" ? "可用" : "已停用"}
-              </em>
-            </header>
-            <dl>
-              <div><dt>品牌</dt><dd>{item.brand || "—"}</dd></div>
-              <div><dt>类别</dt><dd>{item.category || "—"}</dd></div>
-              <div><dt>型号</dt><dd>{item.model || "—"}</dd></div>
-              <div><dt>来源</dt><dd>{item.source || "—"}</dd></div>
-            </dl>
-            <footer>
-              <button onClick={() => toggle(item)}>
-                {item.status === "ACTIVE" ? "停用" : "启用"}
-              </button>
-            </footer>
-          </article>
-        ))}
-        {!items.length && <p className="inline-feedback">暂无已登记的厨电设备。</p>}
-      </div>
-    </div>
-  );
-}
-
 export function RecipeDetailModal({
   recipeId,
   close,
-  openGraph,
+  openGraph, onFavoriteChange, openShopping,
 }: {
   recipeId: string;
   close: () => void;
+  onFavoriteChange?: ()=>void;
+  openShopping?: (id:string)=>void;
   openGraph?: (name: string) => void;
 }) {
   const [recipe, setRecipe] = useState<any>(null),
     [favorite, setFavorite] = useState(false),
     [actionMessage, setActionMessage] = useState(""),
-    [applianceSuggestions, setApplianceSuggestions] = useState<any[]>([]);
+    [applianceSuggestions, setApplianceSuggestions] = useState<any[] | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const [detailError, setDetailError] = useState(""), [attempt, setAttempt] = useState(0);
+  const personalView = Boolean(openShopping);
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    closeButton.current?.focus({ preventScroll: true });
+    return () => {
+      dialog?.close();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
   useEffect(() => {
-    api<any>(`/api/v1/recipes/${recipeId}/detail`).then((value) => { setRecipe(value); setFavorite(Boolean(value.favorite)); });
-    api<any[]>("/api/v1/households").then((items) => {
-      if (!items.length) return;
-      api<any>(`/api/v1/households/${items[0].id}/recipes/${recipeId}/appliance-suggestions`)
-        .then((value) => setApplianceSuggestions(value.suggestions || []))
-        .catch(() => setApplianceSuggestions([]));
-    }).catch(() => setApplianceSuggestions([]));
-  }, [recipeId]);
+    let active = true;
+    setDetailError("");
+    api<any>(`/api/v1/recipes/${recipeId}/detail`)
+      .then(value => { if (active) { setRecipe(value); setFavorite(Boolean(value.favorite)); } })
+      .catch(reason => { if (active) setDetailError(reason instanceof Error ? reason.message : "菜谱详情加载失败"); });
+    if (!personalView) return () => { active = false; };
+    api<any[]>("/api/v1/households").then(async items => {
+      const suggestions = items.length
+        ? (await api(`/api/v1/households/${items[0].id}/recipes/${recipeId}/appliance-suggestions`)).suggestions
+        : [];
+      if (active) setApplianceSuggestions(suggestions || []);
+    }).catch(() => { if (active) setApplianceSuggestions(null); });
+    return () => { active = false; };
+  }, [recipeId, attempt, personalView]);
+  const [savingFavorite,setSavingFavorite]=useState(false);
   const toggleFavorite = async () => {
+    if(savingFavorite) return;
+    setSavingFavorite(true);
+    try {
     const result = await api<any>(`/api/v1/recipes/${recipeId}/favorite`, {
       method: "POST",
     });
-    setFavorite(result.favorite);
+    setFavorite(result.favorite); onFavoriteChange?.();
+    } catch(reason) {setActionMessage(reason instanceof Error ? reason.message : "收藏更新失败");}
+    finally {setSavingFavorite(false);}
   };
+  const [shoppingId,setShoppingId]=useState(""), [savingShopping,setSavingShopping]=useState(false);
   const addToShopping = async () => {
+    if(savingShopping)return;
+    setSavingShopping(true);
     try {
-      await api("/api/v1/shopping-list", {
+      const list = await api("/api/v1/shopping-list", {
         method: "POST",
         body: JSON.stringify({
           recipe_ids: [recipeId],
           title: `${recipe.name}采购清单`,
         }),
       });
-      setActionMessage("缺少的食材已加入购物清单");
+      setShoppingId(list.id);setActionMessage("采购清单已生成");
     } catch (reason) {
       setActionMessage(reason instanceof Error ? reason.message : "加入购物清单失败");
-    }
+    } finally {setSavingShopping(false);}
   };
   return (
-    <div
+    <dialog
+      ref={dialogRef}
       className="recipe-modal-backdrop"
+      aria-label="菜谱详情"
+      onCancel={event => { event.preventDefault(); close(); }}
       onMouseDown={(event) => event.target === event.currentTarget && close()}
-      role="presentation"
     >
-      <article
-        className="recipe-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="菜谱详情"
-      >
+      <article className="recipe-modal">
         <button
           className="modal-close"
+          ref={closeButton}
           onClick={close}
           aria-label="关闭菜谱详情"
         >
           <X />
         </button>
-        {!recipe ? (
+        {detailError ? <LoadError message={detailError} retry={() => setAttempt(n => n + 1)} /> : !recipe ? (
           <Loading text="正在打开菜谱" />
         ) : (
           <>
             <div className="recipe-detail-cover">
-              <img src={recipe.image?.url} alt={`${recipe.name}成品图`} />
+              <img src={recipe.image?.url || recipePlaceholder} onError={showRecipePlaceholder} alt={`${recipe.name}配图`} />
               <div>
                 <span>{recipe.difficulty}</span>
                 <h1>{recipe.name}</h1>
                 <p>{recipe.description}</p>
                 <div>
-                  <b>
+                  {Number(recipe.estimated_minutes) > 0 && <b>
                     <Clock3 />
                     {recipe.estimated_minutes} 分钟
-                  </b>
+                  </b>}
                   <b>
                     <ChefHat />
                     {(recipe.cooking_methods || []).join("、") || "家常做法"}
@@ -2775,22 +2295,22 @@ export function RecipeDetailModal({
             </div>
             <div className="recipe-detail-actions">
               <div>
-                <button onClick={toggleFavorite}>
+                {personalView && <><button disabled={savingFavorite} aria-pressed={favorite} onClick={toggleFavorite}>
                   <Heart className={favorite ? "filled" : ""} />
                   {favorite ? "已收藏" : "收藏菜谱"}
                 </button>
-                <button onClick={addToShopping}>
-                  <ShoppingBasket />加入购物清单
-                </button>
+                <button disabled={savingShopping} onClick={shoppingId && openShopping ? ()=>openShopping(shoppingId) : addToShopping}>
+                  <ShoppingBasket />{shoppingId && openShopping ? "查看购物清单" : "加入购物清单"}
+                </button></>}
                 {openGraph && <button onClick={() => openGraph(recipe.name)}><Network />查看关联图谱</button>}
               </div>
-              <span>{actionMessage || recipe.ingredient_readiness?.summary}</span>
+              <span role="status">{actionMessage || recipe.ingredient_readiness?.summary}</span>
             </div>
-            <section>
+            {personalView && <section>
               <h2>为什么适合我</h2>
               <p>{recipe.recommendation_reason}</p>
-            </section>
-            <section className="recipe-appliance-fit">
+            </section>}
+            {applianceSuggestions && <section className="recipe-appliance-fit">
               <h2>适合我的厨房设备</h2>
               {applianceSuggestions.length ? (
                 <div>{applianceSuggestions.map((item) => (
@@ -2802,15 +2322,15 @@ export function RecipeDetailModal({
                 ))}</div>
               ) : <p>当前家庭厨房中暂无与这道菜可靠匹配的设备记录。</p>}
               <small>仅提供设备适配建议，不会远程启动或设置厨电。</small>
-            </section>
+            </section>}
             <section>
               <h2>所需食材</h2>
               <div className="ingredient-checks">
-                {recipe.ingredient_readiness.required_ingredients.map(
+                {(personalView ? recipe.ingredient_readiness.required_ingredients : recipe.ingredients).map(
                   (name: string) => (
                     <span
                       className={
-                        recipe.ingredient_readiness.available_ingredients.includes(
+                        !personalView ? "" : recipe.ingredient_readiness.available_ingredients.includes(
                           name,
                         )
                           ? "available"
@@ -2818,13 +2338,13 @@ export function RecipeDetailModal({
                       }
                       key={name}
                     >
-                      {recipe.ingredient_readiness.available_ingredients.includes(
+                      {personalView && (recipe.ingredient_readiness.available_ingredients.includes(
                         name,
                       ) ? (
                         <Check />
                       ) : (
                         <ShoppingBasket />
-                      )}
+                      ))}
                       {name}
                     </span>
                   ),
@@ -2834,12 +2354,12 @@ export function RecipeDetailModal({
             <section>
               <h2>烹饪步骤</h2>
               <ol className="recipe-steps">
-                {recipe.steps?.map((step: any, index: number) => (
+                {recipe.steps?.length ? recipe.steps.map((step: any, index: number) => (
                   <li key={step.number || index}>
                     <b>{index + 1}</b>
                     <span>{step.text}</span>
                   </li>
-                )) || (
+                )) : (
                   <li>
                     <span>{recipe.steps_raw || "原始菜谱未记录详细步骤"}</span>
                   </li>
@@ -2853,11 +2373,16 @@ export function RecipeDetailModal({
                 {recipe.source?.source_row
                   ? `第 ${recipe.source.source_row} 行`
                   : ""}
+                {recipe.image?.source && <small className="recipe-image-credit">
+                  {recipe.image.source_url
+                    ? <>配图来自 <a href={recipe.image.source_url} target="_blank" rel="noopener noreferrer">{recipe.image.source}{recipe.image.author ? ` · ${recipe.image.author}` : ""}</a></>
+                    : recipe.image.source}
+                </small>}
               </span>
             </footer>
           </>
         )}
       </article>
-    </div>
+    </dialog>
   );
 }

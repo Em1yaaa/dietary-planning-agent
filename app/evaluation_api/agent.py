@@ -9,10 +9,13 @@ from app.conversation import ConversationState, ConversationStore
 from app.conversation.intent import ConversationIntentParser, IntentAction, normalize_meal_type
 from app.conversation.interpreter import TurnFrameInterpreter
 from app.conversation.ontology import FoodCategoryOntology
+from app.conversation.response_formatter import ConversationResponseFormatter
 from app.conversation.service import ConversationAgentService
-from app.conversation.validation import FinalConstraintValidator
+from app.conversation.taste import only_taste_request, taste_request
+from app.conversation.validation import FinalConstraintValidator, parallel_cooking_minutes
 from app.core import RecipeRepository
-from app.evaluation_api.dimensions import explicit_dimensions
+from app.nutrition import diners
+from app.evaluation_api.dimensions import defaultable_question, dining_roles, explicit_dimensions, participant_profile
 from app.evaluation_api.policy import (
     EvaluationFinalValidator,
     EvaluationMenuValidator,
@@ -55,6 +58,8 @@ class EvaluationFrameInterpreter(TurnFrameInterpreter):
 
 
 class EvaluationConversationService(ConversationAgentService):
+    prefer_measurable_courses = True
+
     def __init__(self, repository: RecipeRepository, recommender: Any, store: ConversationStore,
                  provider: LLMProvider, diet=None) -> None:
         super().__init__(repository, recommender, store, provider, require_llm=True, generate_model_reply=False)
@@ -94,20 +99,13 @@ class EvaluationConversationService(ConversationAgentService):
                 merged.choice_groups.append({"type": "INGREDIENT", "operator": "ANY_OF", "values": list(choices)})
                 merged.patches = [patch for patch in merged.patches if not (
                     patch.type == "INGREDIENT" and patch.operator == "INCLUDE" and str(patch.value) == group)]
-        # No fabricated time guarantee: steps-based simplicity is only a ranking signal.
-        merged.max_dish_time_minutes = merged.max_total_time_minutes = None
-        merged.patches = [item for item in merged.patches if "TIME" not in item.type]
-        for context in merged.participant_contexts:
-            if "辣" in (context.get("include_tastes", []) + context.get("prefer_tastes", [])) and "MEMBER_SPICY" not in merged.member_constraints:
-                merged.member_constraints.append("MEMBER_SPICY")
-            if "辣" in context.get("exclude_tastes", []) and "MEMBER_NO_SPICY" not in merged.member_constraints:
-                merged.member_constraints.append("MEMBER_NO_SPICY")
-        if {"MEMBER_SPICY", "MEMBER_NO_SPICY"} <= set(merged.member_constraints):
-            # Conflicting MEMBER preferences are not a global no-chilli order.
-            merged.include_tastes = [value for value in merged.include_tastes if value != "辣"]
-            merged.exclude_tastes = [value for value in merged.exclude_tastes if value != "辣"]
-            merged.spiciness_level = None
-            merged.patches = [patch for patch in merged.patches if not (patch.type == "TASTE" and "辣" in str(patch.value))]
+        if (merged.max_dish_time_minutes and not merged.max_total_time_minutes
+                and re.search(r"(?:分钟|小时)(?:以?内|之内|左右)?.{0,6}(?:早|午|晚)(?:餐|饭)", message)
+                and not re.search(r"每(?:一)?道|单[道菜]|每个菜", message)):
+            merged.max_total_time_minutes, merged.max_dish_time_minutes = merged.max_dish_time_minutes, None
+            for patch in merged.patches:
+                if patch.type == "MAX_DISH_TIME":
+                    patch.type = "MAX_TOTAL_TIME"
         for item in parsed.constraints:
             if item.get("type") == "HEALTH_GOAL" and item.get("operator") != "REMOVE":
                 values = item.get("value", [])
@@ -174,7 +172,7 @@ class EvaluationConversationService(ConversationAgentService):
         predicates += [lambda recipe, style=style: self.current_validator.supports_style(recipe, style)
                        for style in state.style_preferences]
         if "MEMBER_SPICY" in state.member_constraints:
-            predicates.append(lambda recipe: not self.current_validator.spicy.evaluate(recipe)[0])
+            predicates.append(self.current_validator.spicy.spicy_option)
         if "MEMBER_NO_SPICY" in state.member_constraints:
             predicates.append(lambda recipe: self.current_validator.spicy.evaluate(recipe)[0])
         # 一桌菜缺主食时，替换任何一个位置都修不好，必须让主食本身进入候选。
@@ -183,7 +181,7 @@ class EvaluationConversationService(ConversationAgentService):
         excluded_ids = set(state.rejected_recipe_ids)
         probe_ids = {recipe.recipe_id for recipe in probes}
         extra_staples = 0
-        for recipe in self.book.staples:
+        for recipe in self._without_swapped_dishes(self.book.staples, state):
             if recipe.recipe_id in probe_ids or recipe.recipe_id in excluded_ids:
                 continue
             if meal != "早餐" and self.book.of(recipe).course in DINNER_FORBIDDEN_COURSES:
@@ -285,7 +283,8 @@ class EvaluationAgent:
                 "effective_state": [{"slot": key, **{field: value.get(field) for field in
                     ("desired_ingredients", "excluded_ingredients", "excluded_categories", "desired_tastes",
                      "excluded_tastes", "health_goals", "style_preferences", "dish_group_counts", "dish_count",
-                     "available_ingredients", "ingredient_policy", "choice_groups", "member_constraints")}}
+                     "available_ingredients", "ingredient_policy", "choice_groups", "member_constraints",
+                     "max_dish_time_minutes", "max_total_time_minutes")}}
                     for key, value in committed.get("states", {}).items()],
                 "recent_history": committed.get("history", [])[-8:],
                 "pending_request": committed.get("pending_request"),
@@ -310,10 +309,20 @@ class EvaluationAgent:
             repaired_constraints.append(constraint)
         parsed.constraints = repaired_constraints
         working = copy.deepcopy(committed)
+        pending_taste = (committed.get("pending_request") or {}).get("taste_direction")
+        directions, _ = taste_request(query, bool(pending_taste))
+        if committed.get("result") and directions and only_taste_request(query):
+            parsed = parsed.model_copy(update={"intent": "UPDATE_CONSTRAINT", "planning": {},
+                "target_recipe_names": [], "ambiguity": False, "clarification_needed": False, "clarification_question": None})
         if not committed.get("result") and parsed.planning.get("meals") and parsed.intent in {"QUERY_PLAN", "ASK_ABOUT_MENU"}:
             # There is no existing menu to query; a specified meal is a request
             # for a first plan, not an empty-menu status enquiry.
             parsed.intent = "INITIAL_PLAN"
+        if defaultable_question(parsed.clarification_question or ""):
+            parsed.clarification_question = None
+            parsed.clarification_needed = parsed.ambiguity = False
+            if parsed.intent == "CLARIFY":
+                parsed.intent = "ADD_CONSTRAINT" if committed.get("plan") else "INITIAL_PLAN"
         working["last_semantic"] = parsed.model_dump(mode="json")
         plan = copy.deepcopy(working.get("plan") or {"days": 1, "meals": ["晚餐"], "people_count": 1,
                                                     "alternatives": 1})
@@ -321,7 +330,6 @@ class EvaluationAgent:
         local_dimensions = self.parser.parse(query, [], bool(committed.get("result")))
         # Only an explicit horizon/meal request may enlarge the planning task.
         # Otherwise maintain the previous layout (or a single default dinner).
-        import re
         explicit = explicit_dimensions(query)
         horizon_explicit = explicit["horizon_explicit"]
         if explicit["days"] is not None:
@@ -337,22 +345,31 @@ class EvaluationAgent:
         if not re.search(r"(?:方案|备选|选择|选项|套|种搭配)", query):
             options = {**options}
             options.pop("alternatives", None)
-        for key in ("days", "people_count", "alternatives"):
+        for key in ("days", "alternatives"):
             if options.get(key) is not None:
                 try:
                     plan[key] = int(options[key])
                 except (TypeError, ValueError):
                     return self._clarify(session_id, user_id, committed, query,
                         "请确认规划天数、用餐人数和备选方案数量。", llm_metrics, parsed)
-        for constraint in parsed.constraints:
-            if constraint.get("type") == "PEOPLE_COUNT" and constraint.get("value") is not None:
-                try:
-                    plan["people_count"] = int(constraint["value"])
-                except (TypeError, ValueError):
-                    return self._clarify(session_id, user_id, committed, query,
-                        "请确认这桌饭一共几个人吃。", llm_metrics, parsed)
-        if local_dimensions.people_count is not None:
-            plan["people_count"] = local_dimensions.people_count
+        roles = {**plan.get("dining_roles", {}), **dining_roles(query)}
+        plan["dining_roles"] = roles
+        split_tastes = {"MEMBER_SPICY", "MEMBER_NO_SPICY"} <= set(local_dimensions.member_constraints)
+        numeric = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*(?:个?人|位|口)", query)
+        if (not numeric and committed.get("pending_request") and committed.get("history")
+                and defaultable_question(committed["history"][-1]["content"].split("？")[0])):
+            numeric = re.fullmatch(r"\s*(\d+|[一二两三四五六七八九十]+)[。！!\s]*", query)
+        if split_tastes and numeric and numeric[1] in {"1", "一"}:
+            numeric = None  # “一个人要辣，另一个人不吃” describes preferences for two.
+        count = self.parser._number(numeric[1]) if numeric else local_dimensions.people_count
+        if count is None and re.search(r"我们俩|夫妻俩|两口子", query):
+            count = 2
+        if count is None:
+            # A semantic default of one on a later turn cannot shrink the known table.
+            plan["people_count"] = max((committed.get("plan") or {}).get("people_count", 1),
+                                       len(roles), 2 if split_tastes else 1)
+        else:
+            plan["people_count"] = count
         meals = options.get("meals")
         if meals:
             normalized = list(dict.fromkeys(normalize_meal_type(str(value)) for value in meals))
@@ -368,10 +385,12 @@ class EvaluationAgent:
             if meal:
                 plan["meals"] = [meal]
         question = parsed.clarification_question if parsed.clarification_needed or parsed.ambiguity else None
-        if re.search(r"(?:几|若干|一些)\s*(?:个|位|口)?人", query) and local_dimensions.people_count is None:
+        if re.search(r"(?:几|若干|一些)\s*(?:个|位|口)?(?:人|客人|朋友|同事|家人|亲友)", query) and count is None:
             question = "这桌饭预计一共几个人吃？确认人数后我会结合你的档案和大家的要求安排。"
         if not 1 <= plan["people_count"] <= 10:
             question = "评测接口面向1到10人的家庭用餐，请确认实际人数。"
+        elif len(roles) > plan["people_count"]:
+            question = "提到的用餐成员比总人数多，这顿饭具体是哪几位一起吃？"
         if not 1 <= plan["days"] <= 7 or not 1 <= plan["alternatives"] <= 3:
             question = "请确认规划1到7天，并选择最多3套备选方案。"
         if question:
@@ -383,17 +402,18 @@ class EvaluationAgent:
             previous = versions.pop()
             working.update(copy.deepcopy(previous))
             working["versions"] = versions
-            result = self._result(session_id, user_id, working, "已恢复上一版菜单及当时的有效约束。", llm_metrics)
+            result = self._result(session_id, user_id, working, "已恢复上一版菜单及当时的有效约束。", llm_metrics, profile)
         elif options.get("select_alternative") is not None:
             number = int(options["select_alternative"])
             if not 1 <= number <= plan["alternatives"]:
                 return self._clarify(session_id, user_id, committed, query, "请选择已有备选方案的编号。", llm_metrics)
             working["selected_alternative"] = number
-            result = self._result(session_id, user_id, working, f"已选择方案{number}，菜单与约束均已保留。", llm_metrics)
+            result = self._result(session_id, user_id, working, f"已选择方案{number}，菜单与约束均已保留。", llm_metrics, profile)
         else:
             result = self._plan_turn(session_id, user_id, profile, query, parsed, llm_metrics, working, plan)
             if result.get("status") == "needs_clarification":
-                return self._clarify(session_id, user_id, committed, query, result["message"], llm_metrics, parsed)
+                return self._clarify(session_id, user_id, committed, query, result["message"], llm_metrics, parsed,
+                                     taste_direction=result.get("taste_direction"))
             snapshot = {key: copy.deepcopy(committed.get(key)) for key in
                         ("states", "plan", "selected_alternative", "guest_requirements", "result")}
             if committed.get("result") and snapshot["states"] != working["states"]:
@@ -423,7 +443,8 @@ class EvaluationAgent:
             if (item.get("type") == "PARTICIPANT_CONSTRAINT" and isinstance(item.get("value"), dict)
                     and item["value"] not in guest_requirements):
                 guest_requirements.append(item["value"])
-        profile = copy.deepcopy(profile)
+        host_profile = profile
+        profile = copy.deepcopy(participant_profile(profile, plan))
         for guest in guest_requirements:
             for key, target in (("allergens", "过敏食材"), ("health_goals", "健康需求")):
                 profile[target] = list(dict.fromkeys(profile.get(target, []) + guest.get(key, [])))
@@ -442,6 +463,9 @@ class EvaluationAgent:
                         continue
                     store = ConversationStore()
                     state = restore_state(previous) if previous else ConversationState(key)
+                    pending = (working.get("pending_request") or {}).get("taste_direction")
+                    if pending and previous:
+                        state.pending_clarification = pending
                     if not previous:
                         # Global persistent constraints from the prior plan also apply to new meal slots.
                         source = next(iter(working["states"].values()), None)
@@ -459,11 +483,10 @@ class EvaluationAgent:
                             if recipe.name in used_names and recipe.recipe_id not in used_ids]
                     state.people_count = plan["people_count"]
                     state.meal_type = meal
-                    state.max_dish_time_minutes = state.max_total_time_minutes = state.time_limit = None
                     store.replace(key, state)
                     per_meal = parsed.model_copy(deep=True)
                     per_meal.constraints = [item for item in per_meal.constraints
-                                            if item.get("type") not in {"MEAL_TYPE", "PEOPLE_COUNT", "MAX_DISH_TIME", "MAX_TOTAL_TIME"}]
+                                            if item.get("type") not in {"MEAL_TYPE", "PEOPLE_COUNT"}]
                     per_meal.constraints.append({"type": "MEAL_TYPE", "operator": "SET", "value": meal})
                     per_meal.constraints.append({"type": "PEOPLE_COUNT", "operator": "SET", "value": plan["people_count"]})
                     for guest in guest_requirements:
@@ -475,7 +498,8 @@ class EvaluationAgent:
                     dish_count = dish_target(plan["people_count"], meal)
                     response = service.turn(key, copy.deepcopy(profile), query, dish_count)
                     if response["needs_clarification"] or not response["current_menu"]:
-                        return {"status": "needs_clarification", "message": response["assistant_message"]}
+                        return {"status": "needs_clarification", "message": response["assistant_message"],
+                                "taste_direction": response["state_after"].get("pending_clarification")}
                     after = store.get(key)
                     menu = [self.repository.get(recipe_id) for recipe_id in after.current_menu]
                     final_validation = service.final_validator.validate(menu, profile, after)
@@ -503,6 +527,10 @@ class EvaluationAgent:
                                 "kept_count": len(kept), "changed_count": max(len(removed), len(added))}
                             response["assistant_message"] = "已结合安全约束与餐桌结构安排：" + "、".join(recipe.name for recipe in menu) + "。"
                     if not final_validation["all_passed"]:
+                        if after.ingredient_policy == "ONLY_AVAILABLE" and after.available_ingredients:
+                            inventory = "、".join(after.available_ingredients)
+                            return {"status": "needs_clarification", "message":
+                                f"只用{inventory}，现有菜谱没能配出满足本餐要求的组合。家里还有哪些主食或配菜可以一起用？"}
                         return {"status": "needs_clarification", "message": "真实菜谱无法同时满足全部安全与定性饮食要求，请放宽一项偏好。"}
                     working["states"][key] = after.dump()
                     used_ids.update(after.current_menu)
@@ -514,15 +542,14 @@ class EvaluationAgent:
         working["states"] = {key: value for key, value in working["states"].items() if key in valid_keys}
         message = (replies[0] if len(replies) == 1 else
                    "已按各餐需求完成套餐规划或局部调整，按每天早中晚顺序展示；其余已确认餐次保留。")
-        result = self._result(session_id, user_id, working, message, metrics)
+        result = self._result(session_id, user_id, working, message, metrics, host_profile)
         result["changes"] = all_diffs
-        if any("TIME" in str(item.get("type")) for item in parsed.constraints):
-            result["notices"].append("正式菜谱没有统一制作时长字段；仅优先简便做法，不保证能在指定分钟数内完成。")
         return result
 
-    def _result(self, session_id, user_id, working, message, metrics):
+    def _result(self, session_id, user_id, working, message, metrics, profile):
         alternatives: list[dict[str, Any]] = []
         plan = working.get("plan") or {}
+        profile = participant_profile(profile, plan)
         for alternative in range(1, plan.get("alternatives", 1) + 1):
             meals = []
             for day in range(1, plan.get("days", 1) + 1):
@@ -531,18 +558,33 @@ class EvaluationAgent:
                     recipes = [self.repository.get(recipe_id) for recipe_id in state.current_menu]
                     nutrition = self.diet.nutrition.evaluate(recipes)
                     courses = [self.book.of(recipe).course for recipe in recipes if recipe]
+                    contexts = [*state.participant_contexts, *(working.get("guest_requirements") or [])]
+                    intake = self.recommender.nutrition.calculate(recipes, diners(profile, plan.get("people_count", 1), contexts), meal)
+                    temperatures = [ConversationAgentService._temperature_classification(r)[0] for r in recipes]
+                    meat_count = sum(bool(ConversationAgentService._animal_ingredient_evidence(r)) for r in recipes)
                     meals.append({"day": day, "meal_type": meal,
+                                  "cooking_time": {"estimated_total_minutes": parallel_cooking_minutes(recipes),
+                                                   "max_total_time_minutes": state.max_total_time_minutes,
+                                                   "max_dish_time_minutes": state.max_dish_time_minutes,
+                                                   "prepared_bases": list(dict.fromkeys(base for r in recipes for base
+                                                       in ConversationResponseFormatter.prepared_bases(r))),
+                                                   "basis": "按菜谱步骤估时。并行制作取最长一道，每多一道加3分钟。"},
                                   "recipes": [{"id": recipe.recipe_id, "name": recipe.name,
+                                               "estimated_minutes": recipe.estimated_cooking_time,
                                                "course": self.book.of(recipe).course,
                                                "course_label": COURSE_LABELS.get(self.book.of(recipe).course, "其他")}
                                               for recipe in recipes],
                                   "structure": {"dish_count": len(recipes),
-                                                "meat_count": sum(course in {"MEAT_MAIN", "COLD"} for course in courses),
+                                                "meat_count": meat_count, "vegetarian_count": len(recipes) - meat_count,
+                                                "hot_count": temperatures.count("HOT"), "cold_count": temperatures.count("COLD"),
+                                                "unknown_temperature_count": temperatures.count("UNKNOWN"),
+                                                "cooking_methods": sorted({m for r in recipes for m in ConversationAgentService._dish_methods(r)}),
                                                 "vegetable_count": sum(course == "VEG_SIDE" for course in courses),
                                                 "soup_count": sum(course == "SOUP" for course in courses),
                                                 "staple_count": sum(course in {"RICE", "NOODLE", "DUMPLING"} for course in courses)},
                                   "nutrition": {key: nutrition[key] for key in
                                                 ("mode", "balanced", "has_staple", "has_protein", "has_vegetable", "summary")},
+                                  "intake_plan": intake,
                                   "effective_constraints": EvaluationConversationService._effective_constraints(state)})
             alternatives.append({"index": alternative, "meals": meals})
         selected = working.get("selected_alternative") or 1
@@ -556,9 +598,9 @@ class EvaluationAgent:
                             for meal in meals for recipe in meal["recipes"]], "meals": meals,
                 "alternatives": alternatives, "llm_used": True, "llm_calls": 1,
                 "intent": working.get("last_semantic", {}).get("intent"),
-                "notices": ["仅依据真实菜谱食材、标签和做法作定性建议，不推算营养含量或诊断疾病。"]}
+                "notices": ["营养估算以原方可食部投料及计划份量为依据，缺少重量或成分时仅列已知小计。"]}
 
-    def _clarify(self, session_id, user_id, committed, query, question, metrics, parsed=None):
+    def _clarify(self, session_id, user_id, committed, query, question, metrics, parsed=None, taste_direction=None):
         result = copy.deepcopy(committed.get("result") or {
             "session_id": session_id, "userid": user_id, "recipes": [], "meals": [], "alternatives": [],
         })
@@ -569,6 +611,8 @@ class EvaluationAgent:
         # History persists; active constraints/menu/version are unchanged.
         if parsed is not None:
             committed["pending_request"] = {"query": query, "interpretation": parsed.model_dump(mode="json")}
+            if taste_direction:
+                committed["pending_request"]["taste_direction"] = taste_direction
         self.sessions.save(session_id, user_id, committed)
         return result
 

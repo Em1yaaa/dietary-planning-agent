@@ -64,8 +64,8 @@ def test_all_official_dialog_cases_are_stateful_api_flows() -> None:
     assert results[10]["state_after"]["meal_type"] == "夜宵"
     assert results[10]["state_after"]["dish_count"] == 2
     assert results[11]["state_after"]["people_count"] == 4
-    assert results[11]["group_analysis"]["dish_balance"]["meat_dish_count"] >= 1
-    assert results[11]["group_analysis"]["dish_balance"]["vegetarian_dish_count"] >= 1
+    assert results[11]["meal_analysis"]["dish_balance"]["meat_dish_count"] >= 1
+    assert results[11]["meal_analysis"]["dish_balance"]["vegetarian_dish_count"] >= 1
     assert results[11]["constraint_validation"]["nutrition_structure_passed"]
     assert results[12]["state_after"]["dish_count"] == 5
     assert sum(
@@ -92,7 +92,7 @@ def test_all_official_dialog_cases_are_stateful_api_flows() -> None:
 
     assert results[18]["state_after"]["people_count"] == 6
     assert results[18]["state_after"]["dish_count"] == 7
-    banquet_balance = results[18]["group_analysis"]["dish_balance"]
+    banquet_balance = results[18]["meal_analysis"]["dish_balance"]
     assert banquet_balance["meat_dish_count"] >= 2
     assert banquet_balance["vegetarian_dish_count"] >= 2
     assert banquet_balance["cooking_method_diversity"] >= 2
@@ -106,4 +106,4 @@ def test_all_official_dialog_cases_are_stateful_api_flows() -> None:
     assert results[20]["constraint_validation"]["all_passed"]
     assert results[20]["constraint_validation"]["choice_groups"][0]["passed"]
     assert results[20]["constraint_validation"]["member_constraints"]["passed"]
-    assert results[20]["group_analysis"]["ingredient_reuse"]["coverage"] >= 0.60
+    assert results[20]["meal_analysis"]["ingredient_reuse"]["coverage"] >= 0.60

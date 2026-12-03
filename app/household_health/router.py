@@ -6,15 +6,17 @@ import threading
 import uuid
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 from app.conversation.service import ConversationAgentService
+from app.llm.diet_gateway import DietGateway
 from app.core import RecipeRepository
 from app.household_health.alerts import HouseholdAlertService
+from app.household_health.health_scores import health_history
 from app.household_health.services import (
     GOAL_DEFINITIONS,
     MEDICAL_NOTICE,
@@ -23,6 +25,7 @@ from app.household_health.services import (
     HealthDietRuleEngine,
     HealthDocumentExtractor,
     HouseholdMealPlanner,
+    household_conversation_key,
 )
 from app.household_health.store import HouseholdHealthStore
 from app.product.models import UserAccount
@@ -33,6 +36,20 @@ from app.recommendation import SingleMealRecommendationService
 
 class HouseholdCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+
+
+class FamilyRankEntry(BaseModel):
+    rank: int | None
+    username: str
+    score: int | None
+    member_count: int
+    average_score: float | None
+    rank_change: int | None
+
+
+class FamilyRankings(BaseModel):
+    as_of: date
+    items: list[FamilyRankEntry]
 
 
 class MemberCreate(BaseModel):
@@ -122,6 +139,7 @@ class HouseholdPlanRequest(BaseModel):
 
 
 class HouseholdTurnRequest(HouseholdPlanRequest):
+    use_account_model: bool = False
     message: str = Field(min_length=1, max_length=500)
     client_message_id: str | None = Field(default=None, max_length=128)
     remove_constraint_id: str | None = Field(default=None, max_length=128)
@@ -146,19 +164,19 @@ class ScenarioPatch(BaseModel):
     active: bool | None = None
 
 
-class AppliancePatch(BaseModel):
-    status: str = Field(pattern="^(AVAILABLE|INACTIVE)$")
-
 
 def create_household_health_router(product_store: ProductStore, repository: RecipeRepository,
                                    recommender: SingleMealRecommendationService,
                                    conversation_service: ConversationAgentService | None = None,
-                                   profiles: dict[str, dict[str, Any]] | None = None) -> APIRouter:
+                                   profiles: dict[str, dict[str, Any]] | None = None,
+                                   diet_gateway: DietGateway | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["family-health"])
     bearer = HTTPBearer(auto_error=False)
     store = HouseholdHealthStore(product_store)
     store.seed_rules()
     store.seed_scenarios()
+    store.seed_user01_family()
+    store.seed_account_families(profiles or {})
     extractor = HealthDocumentExtractor()
     adapter = GenericHealthReportAdapter()
     rules = HealthDietRuleEngine()
@@ -246,6 +264,8 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
                   account_value: UserAccount = account_dependency) -> dict[str, Any]:
         result = store.household_summary(account_value.id, household_id)
         if result is None: raise HTTPException(404, "家庭不存在")
+        for member in result["members"]:
+            member["score_history"] = health_history(member["id"])
         result["medical_notice"] = MEDICAL_NOTICE
         return result
 
@@ -253,6 +273,8 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
     def add_member(household_id: str, payload: MemberCreate,
                    account_value: UserAccount = account_dependency) -> dict[str, Any]:
         values = payload.model_dump()
+        if payload.profile_id and (payload.relationship != "本人" or payload.profile_id != account_value.profile_id):
+            raise HTTPException(403, "只能将本人的档案关联到当前账号")
         if payload.relationship == "本人" and account_value.profile_id and profiles:
             source = profiles.get(str(account_value.profile_id), {})
             values.update({
@@ -379,6 +401,11 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
         result["control_mode"] = "ADVICE_ONLY"
         return result
 
+    @router.delete("/households/{household_id}/appliances/{appliance_id}", status_code=204)
+    def delete_appliance(household_id: str, appliance_id: str, account_value: UserAccount = account_dependency):
+        if not store.delete_appliance(account_value.id, household_id, appliance_id):
+            raise HTTPException(404, "厨房设备不存在")
+
     @router.get("/households/{household_id}/recipes/{recipe_id}/appliance-suggestions")
     def appliance_suggestions(household_id: str, recipe_id: str,
                               account_value: UserAccount = account_dependency) -> dict[str, Any]:
@@ -405,6 +432,8 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
         members = [store.member(account_value.id, member["id"]) or member for member in summary["members"]]
         plan = store.household_plan(account_value.id, plan_id) if plan_id \
             else store.latest_household_plan(account_value.id, household_id)
+        if plan_id and (not plan or plan["household_id"] != household_id):
+            raise HTTPException(404, "家庭方案不存在")
         menu = []
         if plan:
             wanted = set(plan["shared_recipe_ids"])
@@ -460,6 +489,8 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
             item["dietary_guidance"] = guidance
             participant_profiles.append({
                 "id": item["id"], "昵称": item["display_name"],
+                "age": item.get("age"), "sex": item.get("sex"), "activity_level": item.get("activity_level"),
+                "dislikes": item.get("dislikes", []),
                 "过敏食材": item.get("allergies", []),
                 "特殊人群": item.get("diagnosed_conditions", []),
                 "健康需求": [GOAL_DEFINITIONS[code]["label"] for code in item.get("goals", [])
@@ -481,23 +512,53 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
             )),
             "体检指标": {}, "口味偏好": "",
         }
-        lock = conversation_locks.setdefault(conversation_id, threading.Lock())
+        key = household_conversation_key(payload.household_id, conversation_id)
+        lock = conversation_locks.setdefault(key, threading.Lock())
         planning_message, kitchen_context = add_kitchen_context(
             payload.message, account_value, payload.household_id,
         )
         with lock:
-            result = conversation_service.turn(
-                conversation_id, profile, planning_message, payload.dish_count,
-                client_message_id=payload.client_message_id,
-                remove_constraint_id=payload.remove_constraint_id,
+            existing_state = conversation_service.store.get(key)
+            session_ids = set(existing_state.current_menu) | {
+                rid for snap in existing_state.menu_history for rid in snap
+            }
+            recent_counts = store.recent_household_recipe_counts(
+                payload.household_id, exclude_conversation_key=key, exclude_recipe_ids=session_ids,
             )
-        result["current_menu"] = decorate_family_menu(
-            list(result.get("current_menu", [])), account_value, payload.household_id,
-        )
-        result["menu"] = result["current_menu"]
-        result["household_id"] = payload.household_id
-        result["participants"] = [{"id": item["id"], "display_name": item["display_name"]} for item in members]
-        result["member_adjustments"] = [planner.goal_planner.member_guidance(item) for item in members]
+            for rid, cnt in product_store.recent_recommended_recipe_counts(
+                account_value.id, exclude_recipe_ids=session_ids,
+            ).items():
+                recent_counts[rid] = recent_counts.get(rid, 0) + cnt
+            if recent_counts:
+                profile["_recent_recipe_counts"] = recent_counts
+            local = (payload.use_account_model and diet_gateway is not None
+                     and diet_gateway.use_local(key, product_store, account_value))
+            if local:
+                result = diet_gateway.turn(key, conversation_service, profile, account_value.profile_id,
+                                           planning_message, payload.dish_count, payload.client_message_id)
+            else:
+                result = conversation_service.turn(
+                    key, profile, planning_message, payload.dish_count,
+                    client_message_id=payload.client_message_id,
+                    remove_constraint_id=payload.remove_constraint_id,
+                    recent_recipe_counts=recent_counts or None,
+                )
+            result["current_menu"] = decorate_family_menu(
+                list(result.get("current_menu", [])), account_value, payload.household_id,
+            )
+            result["menu"] = result["current_menu"]
+            result["household_id"] = payload.household_id
+            result["participants"] = [{"id": item["id"], "display_name": item["display_name"]} for item in members]
+            result["member_adjustments"] = [planner.goal_planner.member_guidance(item) for item in members]
+            if (result["current_menu"] and result.get("commit_status") == "COMMITTED"
+                    and not result.get("needs_clarification")
+                    and result["turn_id"] == (diet_gateway.chats[key].state.turn_sequence if local
+                                              else conversation_service.store.get(key).turn_sequence)):
+                result["plan_id"] = store.save_household_plan(
+                    account_value.id, payload.household_id, payload.participant_ids, payload.message,
+                    {**result, "shared_dishes": result["current_menu"]}, conversation_key=key,
+                )
+        result["conversation_id"] = conversation_id
         result["kitchen_context"] = kitchen_context
         result["medical_notice"] = MEDICAL_NOTICE
         return result
@@ -543,24 +604,13 @@ def create_household_health_router(product_store: ProductStore, repository: Reci
                                        {"active": result.get("active"), "priority": result.get("priority")})
         return result
 
-    @router.get("/admin/appliances")
-    def admin_appliances(_: UserAccount = admin_dependency) -> dict[str, Any]:
-        items = store.all_appliances()
-        return {"items": items, "total": len(items),
-                "notice": "此处仅维护设备登记与启停，不会远程控制厨电。"}
-
-    @router.patch("/admin/appliances/{appliance_id}")
-    def admin_update_appliance(appliance_id: str, payload: AppliancePatch,
-                               admin: UserAccount = admin_dependency) -> dict[str, Any]:
-        result = store.set_appliance_status(appliance_id, payload.status)
-        if result is None:
-            raise HTTPException(404, "厨电设备不存在")
-        product_store.log_admin_action(admin.id, "UPDATE_APPLIANCE", "appliance", appliance_id,
-                                       {"status": result.get("status")})
-        return result
-
     @router.get("/admin/health-dashboard")
     def admin_health_dashboard(_: UserAccount = admin_dependency) -> dict[str, Any]:
         return store.admin_health_stats()
+
+    @router.get("/admin/family-rankings", response_model=FamilyRankings)
+    def admin_family_rankings(_: UserAccount = admin_dependency,
+                             sort_by: Literal["total", "average"] = "total") -> dict[str, Any]:
+        return store.family_rankings(sort_by=sort_by)
 
     return router

@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dotenv import load_dotenv
+from app.llm import load_local_env
 
-load_dotenv(ROOT / ".env")
+load_local_env()
 
 from app.langdiet import LangDietQwen  # noqa: E402
 from evaluation.intent_recognition import attach_predictions, evaluate, load_cases  # noqa: E402
@@ -56,7 +56,7 @@ def main() -> int:
         from app.langdiet.chain import LangChainLLM
 
         if not LangChainLLM().available:
-            print("兜底链不可用：缺少 DASHSCOPE_API_KEY")
+            print("兜底链不可用，请检查当前平台的 API Key。")
         else:
             # 只把规则链没把握的样本送去模型，且合并成少数几次请求——这是省额度的关键
             hybrid = LangDietQwen(dictionary=model.dictionary, llm=LangChainLLM())

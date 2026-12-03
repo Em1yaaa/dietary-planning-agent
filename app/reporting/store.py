@@ -1,22 +1,27 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import UTC, date
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.product.models import (
-    GroupMealEntry,
-    GroupProfile,
+    Household,
+    HouseholdMealPlan,
+    HouseholdMember,
     MealPlan,
     NutritionReportSnapshot,
     PlanExecutionRecord,
     PlanMeal,
+    UserAccount,
     utcnow,
 )
 from app.product.store import ProductStore
+
+
+REPORT_TYPES = ("PERSONAL", "HOUSEHOLD", "MEMBER")
 
 
 def _id(prefix: str) -> str:
@@ -62,194 +67,93 @@ class ReportingStore:
             session.commit()
             return self._execution(row)
 
-    @staticmethod
-    def _group(row: GroupProfile) -> dict[str, Any]:
-        return {"id": row.id, "name": row.name, "group_type": row.group_type,
-                "people_count": row.people_count, "age_group": row.age_group,
-                "special_requirements": row.special_requirements or [],
-                "meal_types": row.meal_types or [], "created_at": row.created_at.isoformat(),
-                "updated_at": row.updated_at.isoformat()}
-
-    @staticmethod
-    def _group_meal(row: GroupMealEntry) -> dict[str, Any]:
-        return {"id": row.id, "date": row.meal_date.isoformat(), "meal_type": row.meal_type,
-                "recipe_ids": row.recipe_ids or [], "source": row.source,
-                "updated_at": row.updated_at.isoformat()}
-
-    def groups(self, user_id: str) -> list[dict[str, Any]]:
+    def linked_member_ids(self, user_id: str, profile_id: str | None) -> list[str]:
+        if not profile_id:
+            return []
         with Session(self.engine) as session:
-            rows = session.scalars(select(GroupProfile).where(GroupProfile.owner_user_id == user_id)
-                                   .order_by(GroupProfile.created_at.desc())).all()
-            return [self._group(row) for row in rows]
+            return list(session.scalars(select(HouseholdMember.id).join(Household).where(
+                Household.owner_user_id == user_id, HouseholdMember.profile_id == profile_id,
+                HouseholdMember.relationship == "本人", HouseholdMember.is_active.is_(True),
+            ).order_by(HouseholdMember.created_at, HouseholdMember.id)))
 
-    def create_group(self, user_id: str, values: dict[str, Any]) -> dict[str, Any]:
+    def household_meals(self, user_id: str, household_id: str, member_id: str | None = None) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
-            row = GroupProfile(id=_id("group"), owner_user_id=user_id, **values)
-            session.add(row)
-            session.commit()
-            return self._group(row)
-
-    def update_group(self, user_id: str, group_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                             GroupProfile.owner_user_id == user_id))
-            if row is None:
-                return None
-            existing_types = set(session.scalars(select(GroupMealEntry.meal_type).where(
-                GroupMealEntry.group_id == group_id)).all())
-            removed = existing_types - set(values["meal_types"])
-            if removed:
-                raise ValueError("请先调整或删除已录入的餐次：" + "、".join(sorted(removed)))
-            for key, value in values.items():
-                setattr(row, key, value)
-            row.updated_at = utcnow()
-            session.commit()
-            return self._group(row)
-
-    def delete_group(self, user_id: str, group_id: str) -> bool:
-        with Session(self.engine) as session:
-            row = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                             GroupProfile.owner_user_id == user_id))
-            if row is None:
-                return False
-            for meal in session.scalars(select(GroupMealEntry).where(GroupMealEntry.group_id == group_id)):
-                session.delete(meal)
-            session.delete(row)
-            session.commit()
-            return True
-
-    def group(self, user_id: str, group_id: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                            GroupProfile.owner_user_id == user_id))
-            if row is None:
-                return None
-            meals = session.scalars(select(GroupMealEntry).where(GroupMealEntry.group_id == group_id)
-                                    .order_by(GroupMealEntry.meal_date, GroupMealEntry.meal_type)).all()
-            return {**self._group(row), "meals": [self._group_meal(meal) for meal in meals]}
-
-    def save_group_meal(self, user_id: str, group_id: str, meal_date: date, meal_type: str,
-                        recipe_ids: list[str], source: str = "MANUAL") -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            group = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                              GroupProfile.owner_user_id == user_id))
-            if group is None:
-                return None
-            row = session.scalar(select(GroupMealEntry).where(GroupMealEntry.group_id == group_id,
-                GroupMealEntry.meal_date == meal_date, GroupMealEntry.meal_type == meal_type))
-            if row is None:
-                row = GroupMealEntry(id=_id("group-meal"), group_id=group_id,
-                                     meal_date=meal_date, meal_type=meal_type)
-                session.add(row)
-            row.recipe_ids, row.source, row.updated_at = recipe_ids, source, utcnow()
-            group.updated_at = utcnow()
-            session.commit()
-            return self._group_meal(row)
-
-    def delete_group_meal(self, user_id: str, group_id: str, meal_id: str) -> bool:
-        with Session(self.engine) as session:
-            group = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                              GroupProfile.owner_user_id == user_id))
-            if group is None:
-                return False
-            meal = session.scalar(select(GroupMealEntry).where(GroupMealEntry.id == meal_id,
-                                                               GroupMealEntry.group_id == group_id))
-            if meal is None:
-                return False
-            session.delete(meal)
-            group.updated_at = utcnow()
-            session.commit()
-            return True
-
-    def update_group_meal(self, user_id: str, group_id: str, meal_id: str, meal_date: date,
-                          meal_type: str, recipe_ids: list[str]) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            group = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                              GroupProfile.owner_user_id == user_id))
-            if group is None:
-                return None
-            meal = session.scalar(select(GroupMealEntry).where(GroupMealEntry.id == meal_id,
-                                                                GroupMealEntry.group_id == group_id))
-            if meal is None:
-                return None
-            occupied = session.scalar(select(GroupMealEntry.id).where(
-                GroupMealEntry.group_id == group_id, GroupMealEntry.meal_date == meal_date,
-                GroupMealEntry.meal_type == meal_type, GroupMealEntry.id != meal_id))
-            if occupied:
-                raise ValueError("目标日期和餐次已有食谱，请先调整该餐或选择其他餐次")
-            meal.meal_date, meal.meal_type = meal_date, meal_type
-            meal.recipe_ids, meal.source, meal.updated_at = recipe_ids, "MANUAL", utcnow()
-            group.updated_at = utcnow()
-            session.commit()
-            return self._group_meal(meal)
-
-    def save_generated_group_meals(self, user_id: str, group_id: str,
-                                   meals: list[dict[str, Any]], replace_existing: bool) -> dict[str, int] | None:
-        with Session(self.engine) as session:
-            group = session.scalar(select(GroupProfile).where(GroupProfile.id == group_id,
-                                                              GroupProfile.owner_user_id == user_id))
-            if group is None:
-                return None
-            existing = {(row.meal_date, row.meal_type): row for row in session.scalars(
-                select(GroupMealEntry).where(GroupMealEntry.group_id == group_id)).all()}
-            saved = skipped = 0
-            for item in meals:
-                slot = (item["date"], item["meal_type"])
-                row = existing.get(slot)
-                if row is not None and not replace_existing:
-                    skipped += 1
-                    continue
-                if row is None:
-                    row = GroupMealEntry(id=_id("group-meal"), group_id=group_id,
-                                         meal_date=slot[0], meal_type=slot[1])
-                    session.add(row)
-                    existing[slot] = row
-                row.recipe_ids = item["recipe_ids"]
-                row.source = "GENERATED"
-                row.updated_at = utcnow()
-                saved += 1
-            if saved:
-                group.updated_at = utcnow()
-            session.commit()
-            return {"saved_meals": saved, "skipped_existing": skipped}
+            rows = session.scalars(select(HouseholdMealPlan).join(Household).where(
+                Household.owner_user_id == user_id, Household.id == household_id,
+            ).order_by(HouseholdMealPlan.created_at, HouseholdMealPlan.id))
+            return [{"id": row.id, "created_at": row.created_at,
+                     "recipe_ids": [str(value) for value in row.shared_recipe_ids or []],
+                     "participant_ids": row.participant_ids or []}
+                    for row in rows if row.shared_recipe_ids and
+                    (member_id is None or member_id in (row.participant_ids or []))]
 
     @staticmethod
-    def _snapshot(row: NutritionReportSnapshot, include_data: bool = True) -> dict[str, Any]:
-        result = {"report_id": row.id, "report_type": row.report_type, "subject_id": row.subject_id,
-                  "generated_at": row.generated_at.isoformat(), "source_version": row.source_version,
-                  "version": row.version}
-        if include_data:
-            result["snapshot_data"] = row.snapshot_data
-        return result
+    def _scope(report_type: str):
+        report = NutritionReportSnapshot
+        if report_type == "MEMBER":
+            return or_(report.report_type == "MEMBER", and_(report.report_type == "PERSONAL", report.subject_id != "self"))
+        if report_type == "PERSONAL":
+            return and_(report.report_type == "PERSONAL", report.subject_id == "self")
+        return report.report_type == report_type
+
+    @staticmethod
+    def _summary(row, subject_name: str | None) -> dict[str, Any]:
+        # Early reports used PERSONAL for both the account and an individual member.
+        scope = "MEMBER" if row.report_type == "PERSONAL" and row.subject_id != "self" else row.report_type
+        generated = row.generated_at
+        if generated.tzinfo is None:
+            generated = generated.replace(tzinfo=UTC)
+        return {"report_id": row.id, "report_type": scope, "subject_id": row.subject_id,
+                "subject_name": subject_name or row.subject_id,
+                "generated_at": generated.isoformat(), "source_version": row.source_version,
+                "version": row.version}
+
+    @classmethod
+    def _snapshot(cls, row: NutritionReportSnapshot) -> dict[str, Any]:
+        data = row.snapshot_data
+        name = (data.get("household") or {}).get("name") or (data.get("profile") or {}).get("display_name")
+        return {**cls._summary(row, name), "snapshot_data": data}
 
     def create_snapshot(self, user_id: str, report_type: str, subject_id: str,
                         source_version: str, snapshot_data: dict[str, Any]) -> dict[str, Any]:
+        if report_type not in REPORT_TYPES:
+            raise ValueError("不支持的报告范围")
         with Session(self.engine) as session:
-            previous = session.scalar(select(NutritionReportSnapshot).where(
-                NutritionReportSnapshot.user_id == user_id,
-                NutritionReportSnapshot.report_type == report_type,
+            # Serialize version allocation, including the first report for a subject.
+            if self.engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                session.execute(select(UserAccount.id).where(UserAccount.id == user_id).with_for_update())
+            previous = session.scalar(select(func.max(NutritionReportSnapshot.version)).where(
+                NutritionReportSnapshot.user_id == user_id, self._scope(report_type),
                 NutritionReportSnapshot.subject_id == subject_id,
-            ).order_by(NutritionReportSnapshot.version.desc()).limit(1))
+            ))
             row = NutritionReportSnapshot(id=_id("nutrition-report"), user_id=user_id,
                 report_type=report_type, subject_id=subject_id, source_version=source_version,
-                version=(previous.version + 1 if previous else 1), snapshot_data=snapshot_data)
+                version=(previous or 0) + 1, snapshot_data=snapshot_data)
             session.add(row)
             session.commit()
             return self._snapshot(row)
 
     def snapshots(self, user_id: str, report_type: str | None = None,
                   subject_id: str | None = None) -> list[dict[str, Any]]:
+        report = NutritionReportSnapshot
         with Session(self.engine) as session:
-            query = select(NutritionReportSnapshot).where(NutritionReportSnapshot.user_id == user_id)
+            name = func.coalesce(report.snapshot_data["household"]["name"].as_string(),
+                                 report.snapshot_data["profile"]["display_name"].as_string()).label("subject_name")
+            query = select(report.id, report.report_type, report.subject_id, report.generated_at,
+                           report.source_version, report.version, name).where(
+                report.user_id == user_id, report.report_type.in_(REPORT_TYPES))
             if report_type:
-                query = query.where(NutritionReportSnapshot.report_type == report_type)
+                query = query.where(self._scope(report_type))
             if subject_id:
-                query = query.where(NutritionReportSnapshot.subject_id == subject_id)
-            rows = session.scalars(query.order_by(NutritionReportSnapshot.generated_at.desc())).all()
-            return [self._snapshot(row, include_data=False) for row in rows]
+                query = query.where(report.subject_id == subject_id)
+            return [self._summary(row, row.subject_name) for row in session.execute(
+                query.order_by(report.generated_at.desc(), report.id.desc()))]
 
     def snapshot(self, user_id: str, report_id: str) -> dict[str, Any] | None:
+        report = NutritionReportSnapshot
         with Session(self.engine) as session:
-            row = session.scalar(select(NutritionReportSnapshot).where(NutritionReportSnapshot.id == report_id,
-                                                                       NutritionReportSnapshot.user_id == user_id))
+            row = session.scalar(select(report).where(report.id == report_id, report.user_id == user_id,
+                report.report_type.in_(REPORT_TYPES)))
             return self._snapshot(row) if row else None

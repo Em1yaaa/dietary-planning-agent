@@ -26,6 +26,13 @@ class ProductBase(DeclarativeBase):
     pass
 
 
+class ModelSourcePreference(ProductBase):
+    __tablename__ = "model_source_preferences"
+
+    scope: Mapped[str] = mapped_column(String(80), primary_key=True)
+    source: Mapped[str] = mapped_column(String(8))
+
+
 class UserAccount(ProductBase):
     __tablename__ = "user_accounts"
 
@@ -58,6 +65,12 @@ class ProfileOverride(ProductBase):
     updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PantryInitialization(ProductBase):
+    __tablename__ = "pantry_initializations"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"), primary_key=True)
 
 
 class FridgeItem(ProductBase):
@@ -177,6 +190,13 @@ class FavoriteRecipe(ProductBase):
     user_id: Mapped[str] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"), index=True)
     recipe_id: Mapped[str] = mapped_column(String(96), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlanningTrendBaseline(ProductBase):
+    __tablename__ = "planning_trend_baselines"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    request_count: Mapped[int] = mapped_column(Integer)
 
 
 class RecommendationLog(ProductBase):
@@ -463,35 +483,6 @@ class PlanExecutionRecord(ProductBase):
     meal_date: Mapped[date] = mapped_column(Date, index=True)
     status: Mapped[str] = mapped_column(String(16), default="PENDING")
     feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
-
-
-class GroupProfile(ProductBase):
-    __tablename__ = "group_profiles"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    owner_user_id: Mapped[str] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(120))
-    group_type: Mapped[str] = mapped_column(String(40))
-    people_count: Mapped[int] = mapped_column(Integer)
-    age_group: Mapped[str | None] = mapped_column(String(80), nullable=True)
-    special_requirements: Mapped[list[str]] = mapped_column(JSON, default=list)
-    meal_types: Mapped[list[str]] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
-
-
-class GroupMealEntry(ProductBase):
-    __tablename__ = "group_meal_entries"
-    __table_args__ = (UniqueConstraint("group_id", "meal_date", "meal_type", name="uq_group_meal_slot"),)
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    group_id: Mapped[str] = mapped_column(ForeignKey("group_profiles.id", ondelete="CASCADE"), index=True)
-    meal_date: Mapped[date] = mapped_column(Date, index=True)
-    meal_type: Mapped[str] = mapped_column(String(24))
-    recipe_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
-    source: Mapped[str] = mapped_column(String(24), default="MANUAL")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

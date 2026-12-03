@@ -214,8 +214,6 @@ class EvaluationMenuValidator(CurrentMenuValidator):
         # the 2000 candidates; copy only the fields whose evaluation view changes.
         safe_state = copy.copy(state)
         safe_state.style_preferences = set(state.style_preferences)
-        # Official data has no duration column. Inferred minutes cannot veto dishes.
-        safe_state.max_dish_time_minutes = safe_state.max_total_time_minutes = safe_state.time_limit = None
         safe_state.style_preferences.discard("LOW_COMPLEXITY")
         result = super().validate(menu, profile, safe_state)
         goals = self.diet.goals(profile, state)

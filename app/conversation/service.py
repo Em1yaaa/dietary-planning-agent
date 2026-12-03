@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 from itertools import combinations
 from typing import Any
 
@@ -36,10 +37,15 @@ from app.conversation.models import (
     constraint_int_value,
 )
 from app.conversation.nutrition import QualitativeNutritionEvaluator, is_primary_staple
+from app.conversation.taste import QUESTION as TASTE_QUESTION, evidence as taste_evidence, matches as matches_taste, only_taste_request, taste_request
+from app.nutrition import (NutritionCalculator, diners, general_meal_request, meal_from_query,
+                           plan_nutrition_for, wants_nutrition_planning)
+from app.nutrition.ingredients import has_complete_batch
 from app.conversation.ontology import FoodCategoryOntology, count_target_matches
 from app.conversation.patch import ConversationStatePatcher
 from app.conversation.response_formatter import ConversationResponseFormatter
 from app.conversation.trace import ConversationTraceStore
+from app.conversation.style_evidence import STYLE_LABELS, preferred_cuisine, simple_preparation, temperature
 from app.conversation.validation import CurrentMenuValidator, FinalConstraintValidator
 from app.core import AllergenValidator, Recipe, RecipeRepository
 from app.llm import LLMParseResult, LLMProvider, LLMRequiredError, LocalRuleFallbackProvider
@@ -80,6 +86,8 @@ FORM_REQUEST_COURSES: dict[str, tuple[str, ...]] = {
 
 
 class ConversationAgentService:
+    prefer_measurable_courses = False
+
     def __init__(self, repository: RecipeRepository, recommender: Any,
                  store: ConversationStore, semantic_provider: LLMProvider | None = None,
                  require_llm: bool = False, generate_model_reply: bool = True) -> None:
@@ -107,8 +115,11 @@ class ConversationAgentService:
     def turn(self, conversation_id: str, profile: dict[str, Any], message: str, dish_count: int | None = None,
              client_message_id: str | None = None,
              remove_constraint_id: str | None = None,
-             intent_override: "ConversationIntent | None" = None) -> dict[str, Any]:
+             intent_override: "ConversationIntent | None" = None,
+             recent_recipe_counts: dict[str, int] | None = None) -> dict[str, Any]:
         turn_started = time.perf_counter()
+        if recent_recipe_counts:
+            profile = {**profile, "_recent_recipe_counts": dict(recent_recipe_counts)}
         # The raw sentence decides whether a breakfast form like 包子 is legitimately requested.
         self._current_message = message or ""
         cache_key = (conversation_id, client_message_id) if client_message_id else None
@@ -120,12 +131,13 @@ class ConversationAgentService:
         committed_state = self.store.get(conversation_id)
         state = copy.deepcopy(committed_state)
         state_checkpoint = copy.deepcopy(committed_state)
-        group_mode = profile.get("_planning_mode") in {"GROUP_QUERY_ONLY", "HOUSEHOLD_SHARED_MEAL"}
-        if group_mode and state.people_count is None:
+        family_mode = profile.get("_planning_mode") == "HOUSEHOLD_SHARED_MEAL"
+        if family_mode and state.people_count is None:
             state.people_count = max(1, min(30, int(profile.get("participant_count", 1))))
-        if group_mode and not state.participant_contexts and profile.get("participant_contexts"):
+        if family_mode and not state.participant_contexts and profile.get("participant_contexts"):
             state.participant_contexts = copy.deepcopy(list(profile.get("participant_contexts", [])))
-        state.profile_context = {key: profile.get(key) for key in ("id", "过敏食材", "特殊人群", "健康需求", "体检指标", "口味偏好")}
+        state.profile_context = {key: profile[key] for key in ("id", "过敏食材", "特殊人群", "健康需求", "体检指标", "口味偏好")
+                                 if profile.get(key) is not None}
         state_before = state_checkpoint.dump()
         old_ids = list(state.current_menu)
         old_menu = self._recipes(old_ids)
@@ -139,7 +151,7 @@ class ConversationAgentService:
         semantic_metrics: dict[str, float | None] = {"llm_ttft_ms": None, "llm_total_ms": 0.0}
         semantic_error: str | None = None
         if self.require_llm and isinstance(self.semantic_provider, LocalRuleFallbackProvider):
-            raise LLMRequiredError("智能对话要求真实千问调用，但后端未读取到有效 DASHSCOPE_API_KEY。")
+            raise LLMRequiredError("智能对话需要调用已配置的模型，请检查后端的模型和密钥配置。")
         if not isinstance(self.semantic_provider, LocalRuleFallbackProvider):
             try:
                 parsed, semantic_metrics = self.semantic_provider.parse_turn(
@@ -150,12 +162,19 @@ class ConversationAgentService:
             except Exception as exc:
                 if self.require_llm:
                     raise LLMRequiredError(
-                        f"本轮千问调用未成功，已自动重试且未修改菜单，未使用本地模板替代。"
+                        f"本轮模型调用未成功，未使用本地模板替代，当前菜单已保留。"
                         f"请稍后重试；若持续出现，再检查 API Key、模型和网络配置：{exc}"
                     ) from exc
                 semantic_error = type(exc).__name__
-                logger.warning("semantic_parser_provider=QWEN failed; fallback=RULE", exc_info=True)
+                logger.warning("semantic parser failed; fallback=RULE", exc_info=True)
+        intent = self._resolve_taste_request(intent, message, state, old_menu)
         frame = self.interpreter.interpret(message, intent, state, old_menu)
+        if intent.taste_adjustments and not intent.needs_clarification:
+            if frame.ambiguities:
+                intent = intent.model_copy(update={"action": IntentAction.CLARIFY, "needs_clarification": True,
+                                                   "clarification_question": "想调哪一道菜的口味？可以说菜名或第几道。"})
+            else:
+                frame.menu_mutation_allowed = True
         turn_id = state.turn_sequence + 1
         state.turn_sequence = turn_id
         focused = next((target.recipe_id for target in frame.targets if target.recipe_id), None)
@@ -163,13 +182,34 @@ class ConversationAgentService:
             state.last_focus = focused
             state.last_mentioned_recipe = focused
         state_delta = StateDelta(reset_mode=frame.reset_mode)
-        if frame.requires_confirmation and not frame.menu_mutation_allowed:
+        single_swap = bool(old_menu) and (
+            intent.action == IntentAction.REPLACE_ONE or
+            (intent.action == IntentAction.REPLACE_SPECIFIC_DISH and (intent.replace_count or 1) == 1)
+        )
+        single_target = None
+        ambiguous_swap = False
+        if single_swap:
+            targets = {target.recipe_id for target in frame.targets if target.recipe_id in old_ids}
+            targets = targets or self._intent_targets(intent, old_menu)
+            if len(targets) == 1:
+                single_target = targets.pop()
+            elif not targets and intent.action == IntentAction.REPLACE_ONE:
+                single_target = self._replacement_slot(old_menu, intent, state)
+            else:
+                ambiguous_swap = True
+        if ambiguous_swap or (frame.requires_confirmation and not frame.menu_mutation_allowed):
             intent = intent.model_copy(update={
                 "action": IntentAction.CLARIFY,
                 "needs_clarification": True,
-                "clarification_question": "当前有多道可能符合指代的菜，请告诉我菜名或第几道。",
+                "clarification_question": "你想换菜单里的哪一道？可以告诉我菜名或第几道。",
             })
         if intent.needs_clarification:
+            if not old_menu and intent.action == IntentAction.INITIAL_PLAN:
+                explicit_styles = self.parser.semantic.resolve(message)
+                confirmed = [c for c in frame.constraints
+                             if c.target_type.value == "STYLE" and c.target in explicit_styles]
+                if confirmed:
+                    state_delta = self.reducer.apply(state, frame.model_copy(update={"constraints": confirmed}), turn_id)
             response = self._response(conversation_id, profile, message, state, intent, old_ids, old_ids, None, state_before)
             response["reason_codes"] = ["CLARIFICATION_REQUIRED"]
             response["commit_status"] = "COMMITTED_NO_MENU_CHANGE"
@@ -209,6 +249,9 @@ class ConversationAgentService:
         state_delta = self.reducer.apply(
             state, frame, turn_id, remove_constraint_id=remove_constraint_id, current_menu=old_menu,
         )
+        reduced = {t for t, direction in intent.taste_adjustments.items() if direction < 0}
+        if reduced:
+            self.reducer.relax_tastes(state, reduced, state_delta)
         if intent.action == IntentAction.REMOVE_CONSTRAINT:
             for event in reversed(state.events):
                 if event.get("active") and any(term in str(event.get("message", "")) for term in ("不辣", "别做辣", "不吃", "不要")):
@@ -254,16 +297,371 @@ class ConversationAgentService:
                            if role not in previous_blueprint)
                 target = max(target, (previous_count or len(old_menu)) + grew)
             state.dish_count = min(12, max(2, target))
-        if group_mode:
+        if single_target:
+            state.dish_count = len(old_ids)
+        if family_mode:
             profile["participant_count"] = state.people_count or int(profile.get("participant_count", 1))
         state = self._fold_dish_form_requests(state)
         query = self._effective_query(state, message)
         pool_result = self.recommender.recommend(profile, query, dish_count=max(30, state.dish_count * 8))
         candidate_ids = [x["recipe_id"] for x in pool_result["menu"]]
         candidate_ids.extend(x.recipe_id for x in self.repository.recipes if x.recipe_id not in candidate_ids)
+        validation_state = state
+        if single_target and "LOW_COMPLEXITY" in state.style_preferences and "LOW_COMPLEXITY" not in intent.style_preferences:
+            # 局部替换只给新菜排序。以前保留的菜可能不符合今天的简单做法判定。
+            # 显式时间上限、忌口及成员约束仍参与整桌校验。
+            validation_state = replace(state, style_preferences=state.style_preferences - {"LOW_COMPLEXITY"})
+        all_candidate_ids = candidate_ids
         candidate_ids = self._rank_candidates(candidate_ids, intent, state, profile)
         menu_validation = self.current_validator.validate(old_menu, profile, state)
-        invalid = set(menu_validation.invalid_recipe_ids)
+        if intent.taste_adjustments and old_menu:
+            target_ids = self._taste_slots(message, old_menu, state)
+            if target_ids is None and (state_checkpoint.pending_clarification or {}).get("kind") == "taste_direction":
+                target_ids = self._taste_slots(state_checkpoint.pending_clarification.get("request", ""), old_menu, state)
+            new_ids = self._adjust_taste(old_menu, candidate_ids, intent.taste_adjustments, validation_state, profile, target_ids)
+        elif single_target:
+            new_ids = self._replace_one_in_place(old_menu, single_target, candidate_ids, intent, validation_state, profile, message)
+            destination = re.search(r"(?:换成|换为|改成)([^，,。；;]+)", message)
+            if (not new_ids and validation_state is not state and destination
+                    and (intent.include_ingredients or self.ontology.detect_mentions(destination[1]))):
+                alternatives = self._rank_candidates(all_candidate_ids, intent, validation_state, profile)
+                new_ids = self._replace_one_in_place(old_menu, single_target, alternatives, intent, validation_state, profile, message)
+        else:
+            plan_from = old_menu
+            invalid = list(menu_validation.invalid_recipe_ids)
+            cuisine = preferred_cuisine(state.style_preferences)
+            if (old_menu and cuisine in intent.style_preferences and not intent.target_recipe_names
+                    and not intent.desired_dish_types and not intent.menu_blueprint
+                    and not re.search(r"(?:加|来|换)(?:一|1)道", message)):
+                mismatched = [r.recipe_id for r in old_menu if not self.current_validator.supports_style(r, cuisine)]
+                invalid.extend(mismatched)
+                if len(mismatched) == len(old_menu):
+                    plan_from = []
+            new_ids = self._plan_menu(plan_from, candidate_ids, intent, state, profile, invalid,
+                                      prefer_more_reuse=bool(re.search(r"大部分|多数|尽量|最好", message)))
+        if new_ids and not old_ids and plan_nutrition_for(message, state.meal_type):
+            people = diners(profile, state.people_count or int(profile.get("participant_count") or 1),
+                            state.participant_contexts)
+            nutrition_focus = wants_nutrition_planning(message)
+            wide_pool = self.prefer_measurable_courses or nutrition_focus or general_meal_request(message)
+            nutrition_pool = candidate_ids if wide_pool else candidate_ids[:60]
+            protected_styles = state.style_preferences - ({"BALANCED", "HOME_STYLE"} if nutrition_focus else set())
+            keep_variety = (self.prefer_measurable_courses and not nutrition_focus
+                            and "SHARED_INGREDIENTS" not in state.style_preferences)
+            def compatible(old, new):
+                if self.book.of(old).course != self.book.of(new).course:
+                    return False
+                return not self.prefer_measurable_courses or all(
+                    not self.current_validator.supports_style(old, style) or self.current_validator.supports_style(new, style)
+                    for style in protected_styles)
+
+            refined = NutritionCalculator().refine_initial(
+                self._recipes(new_ids), self._recipes(nutrition_pool), people, state.meal_type,
+                compatible,
+                lambda trial: self.final_validator.validate(trial, profile, validation_state)["all_passed"],
+                keep_variety=keep_variety)
+            if self.prefer_measurable_courses or nutrition_focus or all(map(has_complete_batch, refined)):
+                new_ids = [r.recipe_id for r in refined]
+        final_validation = self.final_validator.validate(self._recipes(new_ids), profile, validation_state)
+        if new_ids and not single_swap and not intent.taste_adjustments and not final_validation["desired_tastes_passed"]:
+            missing = {t: 1 for t, dishes in final_validation["taste_matches"].items() if not dishes}
+            repaired = self._adjust_taste(self._recipes(new_ids), candidate_ids, missing, validation_state,
+                                          profile, (set(new_ids) - set(old_ids)) or None)
+            if repaired:
+                new_ids = repaired
+                final_validation = self.final_validator.validate(self._recipes(new_ids), profile, validation_state)
+        if ((single_swap or intent.taste_adjustments) and not new_ids) or not self._hard_commit_passed(final_validation):
+            rollback_state = copy.deepcopy(state_checkpoint)
+            rollback_state.turn_sequence = turn_id
+            rollback_state.events.append({
+                "turn_id": turn_id,
+                "message": message,
+                "intent": intent.action.value,
+                "active": False,
+                "rolled_back": True,
+                "constraint_patch": {"added": {}, "removed": {}},
+            })
+            question = "现有真实菜谱暂时无法在不违反安全和数量要求的前提下完成调整，请换一种要求。"
+            if final_validation["member_constraints"]["split_tastes"]:
+                reasons = "、".join(final_validation["failure_reasons"])
+                question = f"这次没找到能同时满足要求的搭配，卡在{reasons}。这桌菜先保留，你愿意放宽哪项要求？"
+            if intent.taste_adjustments:
+                tastes = "、".join(intent.taste_adjustments)
+                question = f"按现有菜谱，没找到既能按要求调整{tastes}味、又能保留其他要求的同类菜。可以改动哪道菜，或换个口味方向？"
+                if old_menu:
+                    scoped = [r for r in old_menu if target_ids is None or r.recipe_id in target_ids]
+                    absent = [t for t, direction in intent.taste_adjustments.items() if direction < 0 and scoped
+                              and not any(taste_evidence(r, t)[0] for r in scoped)]
+                    if absent:
+                        question = f"菜单先保留。指定范围的菜谱里没有找到明显的{'、'.join(absent)}味依据。哪一道吃起来偏重？我可以单独帮你换。"
+            rollback_intent = intent.model_copy(update={
+                "action": IntentAction.CLARIFY if intent.taste_adjustments else intent.action,
+                "needs_clarification": True,
+                "clarification_question": (
+                    "保留其他菜时，暂时找不到符合当前要求的替代菜。这桌菜已保留，你想放宽哪项要求？"
+                    if single_swap and not intent.taste_adjustments else question
+                ),
+            })
+            response = self._response(
+                conversation_id, profile, message, rollback_state, rollback_intent,
+                old_ids, old_ids, pool_result, state_before, menu_validation.model_dump(mode="json"),
+            )
+            response["commit_status"] = "ROLLED_BACK"
+            return self._finish_turn(
+                response, rollback_state, profile, message, semantic_analysis, semantic_metrics,
+                semantic_error, state_checkpoint, turn_started, frame, state_delta, client_message_id,
+                violations=final_validation.get("dish_results", []),
+            )
+        edit_distance = calculate_menu_edit_distance(
+            old_ids, new_ids, 1 if single_swap else self._minimal_required_edits(old_menu, state),
+            self._reason_codes(intent, old_menu, state),
+        )
+        delta = edit_distance.model_dump(mode="json")
+        if intent.taste_adjustments:
+            axes = set(intent.taste_adjustments)
+            delta["taste_change"] = {
+                "axes": sorted(axes), "previous": sorted(axes & state_checkpoint.desired_tastes),
+                "added": [r.constraint_id for r in state_delta.added
+                          if r.target_type.value == "TASTE" and r.target in axes and r.type.value == "INCLUDE"],
+                "removed": [r.model_dump(mode="json") for r in state_delta.deactivated
+                            if r.target_type.value == "TASTE" and r.target in axes and r.type.value == "INCLUDE"],
+            }
+        state.save_version(new_ids, reason=intent.action.value, delta=delta)
+        if edit_distance.added and edit_distance.removed:
+            state.last_replaced_recipe = edit_distance.added[-1]
+        if single_swap or intent.taste_adjustments:
+            state.last_focus = state.last_mentioned_recipe = state.last_replaced_recipe
+        state.last_action = intent.action.value
+        state.events.append({"turn_id": turn_id, "message": message, "intent": intent.action.value,
+                             "active": True, "constraint_patch": {"added": patch.added, "removed": patch.removed}})
+        state.previous_intents.append(intent.action.value)
+        logger.info("conversation=%s message=%r intent=%s confidence=%.2f patch=%s old=%s keep=%s remove=%s add=%s new=%s",
+                    conversation_id, message, intent.action.value, intent.confidence, patch, old_ids,
+                    edit_distance.kept, edit_distance.removed, edit_distance.added, new_ids)
+        response = self._response(conversation_id, profile, message, state, intent, old_ids, new_ids, pool_result, state_before,
+                                  menu_validation.model_dump(mode="json"), final_validation)
+        if single_target and validation_state is not state:
+            for dish in self._recipes(edit_distance.added):
+                if not simple_preparation(dish):
+                    response["assistant_message"] += f"这道{dish.name}的做法较费时，预计约 {dish.estimated_cooking_time} 分钟。"
+        response["menu_edit_distance"] = edit_distance.model_dump(mode="json")
+        response["reason_codes"] = edit_distance.reason_codes
+        response["commit_status"] = "COMMITTED"
+        return self._finish_turn(response, state, profile, message, semantic_analysis, semantic_metrics,
+                                 semantic_error, state_checkpoint, turn_started, frame, state_delta,
+                                 client_message_id, violations=menu_validation.model_dump(mode="json").get("dish_results", []))
+
+    def _resolve_taste_request(self, intent: ConversationIntent, message: str, state: ConversationState,
+                               menu: list[Recipe]) -> ConversationIntent:
+        if re.search(r"撤销|撤回|回退|回到|取消.{0,8}(?:限制|要求)", message):
+            return intent
+        awaiting = (state.pending_clarification or {}).get("kind") == "taste_direction"
+        changes, vague = taste_request(message, awaiting)
+        if not menu:
+            if changes and not intent.needs_clarification:
+                intent = intent.model_copy(deep=True)
+                intent.include_tastes = list(dict.fromkeys(intent.include_tastes + [t for t, d in changes.items() if d > 0]))
+            return intent
+        if not changes and not vague:
+            if awaiting:
+                state.pending_clarification = None
+            return intent
+        # Factual questions about the existing dish do not request a change.
+        if re.search(r"(?:辣不辣|甜不甜|为什么|是不是|会不会|哪(?:一?道|个)|哪个更)", message) or (
+                re.search(r"吗[？?。]?$", message) and not re.search("可以|能否|能不能|能让|能做|能换", message)):
+            named = [r.name for r in menu if r.name in message]
+            return intent.model_copy(update={"action": IntentAction.ASK_ABOUT_DISH if named else IntentAction.ASK_ABOUT_MENU,
+                                             "target_recipe_names": named, "needs_clarification": False})
+        intent = intent.model_copy(deep=True)
+        if vague:
+            state.pending_clarification = {"kind": "taste_direction", "request": message}
+            intent.action = IntentAction.CLARIFY
+            intent.needs_clarification = True
+            intent.clarification_question = TASTE_QUESTION
+            return intent
+        if only_taste_request(message):
+            # A standalone taste adjustment cannot change diners, time limits, dish count or a past swap target.
+            intent = ConversationIntent(action=IntentAction.UPDATE_CONSTRAINT, target_scope=TargetScope.MENU)
+        pending = state.pending_clarification or {}
+        if awaiting:
+            prior = self.parser.parse(pending.get("request", ""), menu, True)
+            for field in ("exclude_ingredients", "exclude_categories", "exclude_tastes", "health_goals"):
+                setattr(intent, field, list(dict.fromkeys(getattr(prior, field) + getattr(intent, field))))
+            for field in ("max_dish_time_minutes", "max_total_time_minutes", "sweetness_level"):
+                if getattr(intent, field) is None:
+                    setattr(intent, field, getattr(prior, field))
+        state.pending_clarification = None
+        intent.taste_adjustments = changes
+        conflicts = [t for t, direction in changes.items() if direction > 0 and
+                     (t in state.excluded_tastes or (awaiting and t in prior.exclude_tastes)
+                      or re.search(rf"(?:不吃|不能吃|不要|不放){t}", message))]
+        if conflicts:
+            if awaiting:
+                state.pending_clarification = pending
+            intent.action = IntentAction.CLARIFY
+            intent.needs_clarification = True
+            intent.clarification_question = f"之前要求避开{'、'.join(conflicts)}味。这次是要取消这项要求，还是只调整其中一位家人的菜？"
+            return intent
+        if changes.get("咸") == 1 and (
+                "高血压" in (state.profile_context.get("特殊人群") or [])
+                or {"低盐", "降压", "降血压"} & (state.health_goals | set(state.profile_context.get("健康需求") or []))):
+            intent.action = IntentAction.CLARIFY
+            intent.needs_clarification = True
+            intent.clarification_question = "你有控盐要求。要保留这个要求，改选蒜香或酸香的菜吗？"
+            return intent
+        intent.needs_clarification = False
+        intent.clarification_question = None
+        # A short menu-level refinement does not inherit the previous swap target
+        # from a model's interpretation of dialogue history.
+        if not re.search(r"换|替|第.+道|这道|那道|刚才|刚换", message) and not any(r.name in message for r in menu):
+            intent.target_recipe_names = []
+            intent.target_recipe_ids = []
+            intent.target_scope = TargetScope.MENU
+            intent.action = IntentAction.UPDATE_CONSTRAINT
+        elif intent.action not in {IntentAction.REPLACE_ONE, IntentAction.REPLACE_SPECIFIC_DISH}:
+            intent.action = IntentAction.UPDATE_CONSTRAINT
+        intent.exclude_tastes = [t for t in intent.exclude_tastes if t not in changes]
+        intent.include_tastes = list(dict.fromkeys(
+            [t for t in intent.include_tastes if t not in changes] + [t for t, d in changes.items() if d > 0]))
+        intent.patches = [p for p in intent.patches if p.type != "TASTE" or str(p.value) not in changes]
+        return intent
+
+    def _taste_slots(self, message: str, menu: list[Recipe], state: ConversationState) -> set[str] | None:
+        selected, protected = set(), set()
+        scoped = False
+        for clause in re.split(r"[，,。；;]", message):
+            keep = bool(re.search(r"不动|别动|不变|保留|别换|不要换", clause))
+            refs = self.interpreter.references.resolve(clause, state, menu)
+            ids = set(refs.recipe_ids)
+            if not ids:
+                role = next((role for word, role in (("主食", "STAPLE"), ("主菜", "MEAT_MAIN"),
+                                                     ("素菜", "VEG_SIDE"), ("汤", "SOUP")) if word in clause), None)
+                if role:
+                    ids = {r.recipe_id for r in menu if self._swap_role(r) == role}
+                    scoped |= not keep
+            if keep:
+                protected.update(ids)
+            else:
+                selected.update(ids)
+        if selected or scoped:
+            return selected - protected
+        if protected:
+            remaining = [r for r in menu if r.recipe_id not in protected]
+            sides = {r.recipe_id for r in remaining if self._swap_role(r) in {"MEAT_MAIN", "VEG_SIDE"}}
+            return sides or {r.recipe_id for r in remaining}
+        return None
+
+    def _adjust_taste(self, menu: list[Recipe], candidate_ids: list[str], changes: dict[str, int],
+                      state: ConversationState, profile: dict[str, Any], target_ids: set[str] | None) -> list[str]:
+        slots = [i for i, r in enumerate(menu) if target_ids is None or r.recipe_id in target_ids]
+        roles = {i: self._swap_role(menu[i]) for i in slots}
+        # Preserve the table's staple and soup when seasoning a regular main/side.
+        if target_ids is None and any(roles[i] in {"MEAT_MAIN", "VEG_SIDE"} for i in slots):
+            slots = [i for i in slots if roles[i] in {"MEAT_MAIN", "VEG_SIDE"}]
+        names = {RecommendationEligibilityPolicy.normalized_name(r) for r in menu}
+        rejected = set(state.rejected_recipe_ids)
+        candidates = [r for r in self._recipes(candidate_ids) if r.recipe_id not in rejected
+                      and RecommendationEligibilityPolicy.normalized_name(r) not in names]
+        old_levels = {i: {t: taste_evidence(menu[i], t)[0] for t in changes} for i in slots}
+        ranked = []
+        for rank, recipe in enumerate(candidates):
+            role = self._swap_role(recipe)
+            levels = {t: taste_evidence(recipe, t)[0] for t in changes}
+            for i in slots:
+                if roles[i] != role:
+                    continue
+                gains = [(levels[t] - old_levels[i][t]) * direction for t, direction in changes.items()]
+                if min(gains) <= 0:
+                    continue
+                # Ingredient/tag corroboration alone cannot prove one seasoned dish is stronger than another.
+                if any({levels[t], old_levels[i][t]} == {1, 2} for t in changes):
+                    continue
+                # Prefer changing an already flavoured dish when intensifying it.
+                # Prefer a characteristic flavour to a trace seasoning; explicit strong heat comes last.
+                priority = (not any(old_levels[i].values()), any(levels[t] == 3 for t in changes),
+                            -sum(gains), self.book.of(recipe).course != self.book.of(menu[i]).course,
+                            rank, i)
+                ranked.append((priority, i, recipe))
+        old_styles = {s for s in state.style_preferences & STYLE_LABELS.keys()
+                      if any(self.current_validator.supports_style(r, s) for r in menu)}
+        for _, i, recipe in sorted(ranked, key=lambda row: row[0]):
+            trial = menu[:i] + [recipe] + menu[i + 1:]
+            check = self.final_validator.validate(trial, profile, state)
+            if check["all_passed"] and all(check["style_checks"].get(s) for s in old_styles):
+                return [r.recipe_id for r in trial]
+        return []
+
+    def _replace_one_in_place(self, menu: list[Recipe], target_id: str, candidate_ids: list[str],
+                              intent: ConversationIntent, state: ConversationState, profile: dict[str, Any],
+                              message: str) -> list[str]:
+        slot = next(index for index, recipe in enumerate(menu) if recipe.recipe_id == target_id)
+        kept = menu[:slot] + menu[slot + 1:]
+        if not all(self.recommender._is_recommendable(recipe) for recipe in kept):
+            return []
+        if not self.current_validator.validate(kept, profile, state).passed:
+            return []
+        old_names = {RecommendationEligibilityPolicy.normalized_name(recipe) for recipe in menu}
+        rejected = set(state.rejected_recipe_ids)
+        role = self._swap_role(menu[slot])
+        course = self.book.of(menu[slot]).course
+        missing = {style for style in state.style_preferences & STYLE_LABELS.keys()
+                   if not any(self.current_validator.supports_style(r, style) for r in kept)}
+        preserve = {style for style in missing if self.current_validator.supports_style(menu[slot], style)}
+        priorities = set(missing)
+        if state.meal_type == "夜宵" and "HOT_SERVING" in state.style_preferences and not any(
+            self.current_validator.supports_style(r, "WARM_STOMACH") for r in kept
+        ):
+            priorities.add("WARM_STOMACH")
+        request = re.search(r"(?:换成|换为|改成|换一道|换个)([^，。；,;]*)", message)
+        destination = request.group(1) if request else ""
+        requested_categories = [c for c, _ in self.ontology.detect_mentions(destination)]
+        explicit_destination = bool(set(requested_categories) - {"SPICY_DISH", "HOT_DISH"}
+                                    or (destination and intent.include_ingredients))
+        cuisine = preferred_cuisine(state.style_preferences)
+        candidates = [r for r in self._recipes(candidate_ids)
+                      if (self._swap_role(r) == role or explicit_destination)
+                      and all(self.ontology.matches(r, c) for c in requested_categories)]
+        candidates.sort(key=lambda recipe: (
+            -sum(self.current_validator.supports_style(recipe, style) for style in priorities),
+            self._swap_role(recipe) != role,
+            -sum(matches_taste(recipe, t) and any(t in tag for tag in recipe.taste_tags)
+                 for t in intent.include_tastes),
+            bool(cuisine) and not self.current_validator.supports_style(recipe, cuisine),
+            self.book.of(recipe).course != course,
+        ))
+        for recipe in candidates:
+            if recipe.recipe_id in rejected or RecommendationEligibilityPolicy.normalized_name(recipe) in old_names:
+                continue
+            if self.book.of(recipe).course in {"DESSERT", "BEVERAGE", "PASTRY", "OTHER"} and self.book.of(recipe).course != course:
+                continue
+            if not all(self.current_validator.supports_style(recipe, style) for style in preserve):
+                continue
+            if not self._menu_satisfies([recipe], intent):
+                continue
+            trial = [*menu[:slot], recipe, *menu[slot + 1:]]
+            if self.final_validator.validate(trial, profile, state)["all_passed"]:
+                return [item.recipe_id for item in trial]
+        return []
+
+    def _plan_menu(self, old_menu: list[Recipe], candidate_ids: list[str], intent: ConversationIntent,
+                   state: ConversationState, profile: dict[str, Any], invalid_ids: list[str],
+                   *, prefer_more_reuse: bool = False) -> list[str]:
+        old_ids = [recipe.recipe_id for recipe in old_menu]
+        invalid = set(invalid_ids)
+        if (old_menu and len(old_menu) == state.dish_count and {"MEMBER_SPICY", "MEMBER_NO_SPICY"} <= state.member_constraints
+                and not intent.target_recipe_names and intent.action in {
+                    IntentAction.ADD_CONSTRAINT, IntentAction.UPDATE_CONSTRAINT, IntentAction.INCLUDE_INGREDIENT,
+                    IntentAction.INCLUDE_TASTE,
+                }):
+            adjusted = self._adjust_shared_table(old_menu, candidate_ids, intent, state, profile, invalid)
+            if adjusted:
+                if "SHARED_INGREDIENTS" in intent.style_preferences and prefer_more_reuse:
+                    menu = self._recipes(adjusted)
+                    if SharedIngredientOptimizer.reuse_coverage(menu)["coverage"] < .60:
+                        improved = self._adjust_shared_table(menu, candidate_ids, intent, state, profile, set(),
+                                                             minimum_coverage=.60)
+                        return improved or adjusted
+                return adjusted
         seen_old_names: set[str] = set()
         for recipe in old_menu:
             normalized_name = "".join(recipe.name.split()).casefold()
@@ -293,8 +691,6 @@ class ConversationAgentService:
         if intent.action == IntentAction.REPLAN_ALL:
             invalid.update(old_ids)
             state.rejected_recipe_ids.extend(x for x in old_ids if x not in state.rejected_recipe_ids)
-        elif intent.action == IntentAction.REPLACE_ONE and old_ids:
-            invalid.add(self._replacement_slot(old_menu, intent, state))
         elif intent.action in {IntentAction.INCLUDE_INGREDIENT, IntentAction.INCLUDE_TASTE,
                               IntentAction.UPDATE_CONSTRAINT, IntentAction.ADD_CONSTRAINT}:
             # "再加一碗汤"是往桌上添东西，不是把现有的菜换掉。
@@ -304,11 +700,8 @@ class ConversationAgentService:
                 invalid.add(self._replacement_slot(old_menu, intent, state))
         candidate_ids = self._filter_dish_group_candidates(candidate_ids, old_menu, invalid, state)
         candidate_ids = self._filter_cardinality_candidates(candidate_ids, old_menu, invalid, state)
-        patched_ids, diff = self.planner.patch(old_ids, candidate_ids, invalid, state.dish_count)
+        patched_ids, _ = self.planner.patch(old_ids, candidate_ids, invalid, state.dish_count)
         new_ids = self._refill_vacated_roles(old_ids, patched_ids, candidate_ids, invalid, state)
-        if new_ids != patched_ids:
-            # 补位换过人，差额要按最终菜单重算，否则接口回的"换了哪几道"是错的。
-            _, diff = self.planner.patch(old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count)
         # 用户明确要求"食材共用"时，记下达成度最高的那一版菜单：
         # 后面的营养补位、约束修补各自只看自己那一维，很容易把好不容易凑起来的
         # 共用关系换散（四道菜各买各的）。最后一步用这份快照兜回来。
@@ -327,7 +720,6 @@ class ConversationAgentService:
                     and any(too_slow(recipe_id) for recipe_id in old_ids))
         if not old_ids or squeezed:
             new_ids = self._select_initial(candidate_ids, state, profile)
-            diff = self.planner.patch([], candidate_ids, set(), state.dish_count)[1]
         elif "SHARED_INGREDIENTS" in state.style_preferences:
             # 用户说了"食材尽量共用"就该真去优化，不能只在团餐模式下才做——
             # 单人对话里说"鱼和鸡翅二选一、食材共用"同样是一句明确要求。
@@ -346,7 +738,7 @@ class ConversationAgentService:
             improved_ids = [recipe.recipe_id for recipe in improved]
             if improved_ids != new_ids:
                 reuse_replacements = set(new_ids) - set(improved_ids)
-                new_ids, diff = self.planner.patch(new_ids, improved_ids, reuse_replacements, state.dish_count)
+                new_ids, _ = self.planner.patch(new_ids, improved_ids, reuse_replacements, state.dish_count)
             # 一道一道地换有时候换不出结果：四道菜里只换一道，剩下三道照样各买各的。
             # 这时按"共用食材"重新组一次桌，只有确实更好才采用——不达标就维持原样。
             new_ids = self._replan_for_shared_ingredients(new_ids, candidate_ids, state, profile)
@@ -360,11 +752,7 @@ class ConversationAgentService:
                 ]), protected_ids=set(old_ids) - invalid
             )
             improved_ids = [recipe.recipe_id for recipe in nutrition_improved]
-            if improved_ids != new_ids:
-                new_ids = improved_ids
-                _, diff = self.planner.patch(
-                    old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count
-                )
+            new_ids = improved_ids
         repaired = self._repair_menu_constraints(
             self._recipes(new_ids), self._recipes([
                 recipe_id for recipe_id in candidate_ids[:800] if recipe_id not in invalid
@@ -372,9 +760,7 @@ class ConversationAgentService:
             protected_ids=set(old_ids) - invalid,
         )
         repaired_ids = [recipe.recipe_id for recipe in repaired]
-        if repaired_ids != new_ids:
-            new_ids = repaired_ids
-            _, diff = self.planner.patch(old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count)
+        new_ids = repaired_ids
         # 多轮局部替换的护栏：换完之后还必须是一桌完整的饭（有主食、有主菜）。
         guarded, guard_notes = self.composer.repair_table(
             self._recipes(new_ids), state.meal_type,
@@ -399,71 +785,74 @@ class ConversationAgentService:
                 keep.add(staple.recipe_id)
             guarded = [recipe for recipe in guarded if recipe.recipe_id in keep]
             guarded_ids = [recipe.recipe_id for recipe in guarded]
-        if guarded_ids != new_ids:
-            new_ids = guarded_ids
-            _, diff = self.planner.patch(old_ids, new_ids, set(old_ids) - set(new_ids), state.dish_count)
+        new_ids = guarded_ids
         if shared_snapshot:
             new_ids = self._keep_best_shared_menu(
                 new_ids, shared_snapshot, profile, state,
                 self._recipes([recipe_id for recipe_id in candidate_ids[:800]
                                if recipe_id not in invalid]),
             )
-        final_validation = self.final_validator.validate(self._recipes(new_ids), profile, state)
-        if not self._hard_commit_passed(final_validation):
-            rollback_state = copy.deepcopy(state_checkpoint)
-            rollback_state.turn_sequence = turn_id
-            rollback_state.events.append({
-                "turn_id": turn_id,
-                "message": message,
-                "intent": intent.action.value,
-                "active": False,
-                "rolled_back": True,
-                "constraint_patch": {"added": {}, "removed": {}},
-            })
-            rollback_intent = intent.model_copy(update={
-                "needs_clarification": True,
-                "clarification_question": "现有真实菜谱暂时无法在不违反安全和数量要求的前提下完成调整，请换一种要求。",
-            })
-            response = self._response(
-                conversation_id, profile, message, rollback_state, rollback_intent,
-                old_ids, old_ids, pool_result, state_before, menu_validation.model_dump(mode="json"),
-            )
-            response["commit_status"] = "ROLLED_BACK"
-            return self._finish_turn(
-                response, rollback_state, profile, message, semantic_analysis, semantic_metrics,
-                semantic_error, state_checkpoint, turn_started, frame, state_delta, client_message_id,
-                violations=final_validation.get("dish_results", []),
-            )
-        edit_distance = calculate_menu_edit_distance(
-            old_ids, new_ids, self._minimal_required_edits(old_menu, state),
-            self._reason_codes(intent, old_menu, state),
-        )
-        state.save_version(new_ids, reason=intent.action.value,
-                           delta=edit_distance.model_dump(mode="json"))
-        state.last_replaced_recipe = edit_distance.removed[-1] if edit_distance.removed else state.last_replaced_recipe
-        state.last_action = intent.action.value
-        state.events.append({"turn_id": turn_id, "message": message, "intent": intent.action.value,
-                             "active": True, "constraint_patch": {"added": patch.added, "removed": patch.removed}})
-        state.previous_intents.append(intent.action.value)
-        logger.info("conversation=%s message=%r intent=%s confidence=%.2f patch=%s old=%s keep=%s remove=%s add=%s new=%s",
-                    conversation_id, message, intent.action.value, intent.confidence, patch, old_ids,
-                    diff.keep, diff.remove, diff.add, new_ids)
-        response = self._response(conversation_id, profile, message, state, intent, old_ids, new_ids, pool_result, state_before,
-                                  menu_validation.model_dump(mode="json"))
-        unmet = (final_validation.get("member_constraints") or {}).get("checks") or {}
-        if unmet.get("spicy_option") is False:
-            # 需求记下了、菜也上了，只是这桌偏清淡没辣菜。如实说一句，
-            # 比回滚后让用户重说一遍"一个人想吃辣"有用。
-            note = "这桌按健康档案配得偏清淡，还没上辣菜；需要的话我给想吃辣的那位单独加一道。"
-            base = str(response.get("assistant_message") or "").strip()
-            response["assistant_message"] = note if "成员口味" in base else f"{base} {note}".strip()
-            response["reason_codes"] = list(response.get("reason_codes") or []) + ["MEMBER_TASTE_PARTIAL"]
-        response["menu_edit_distance"] = edit_distance.model_dump(mode="json")
-        response["reason_codes"] = edit_distance.reason_codes
-        response["commit_status"] = "COMMITTED"
-        return self._finish_turn(response, state, profile, message, semantic_analysis, semantic_metrics,
-                                 semantic_error, state_checkpoint, turn_started, frame, state_delta,
-                                 client_message_id, violations=menu_validation.model_dump(mode="json").get("dish_results", []))
+        return new_ids
+
+    def _adjust_shared_table(self, menu: list[Recipe], candidate_ids: list[str], intent: ConversationIntent,
+                             state: ConversationState, profile: dict[str, Any], invalid: set[str],
+                             minimum_coverage: float = 0.0) -> list[str]:
+        """先检查原桌，再尝试只动一个位置；每个方案都用累积要求验整桌。"""
+        initial = self.final_validator.validate(menu, profile, state)
+        if (initial["all_passed"] and initial["style_checks_passed"] and self._menu_satisfies(menu, intent)
+                and initial["ingredient_reuse"]["coverage"] >= minimum_coverage):
+            return [dish.recipe_id for dish in menu]
+        if len(invalid) > 1:
+            return []
+        checks = initial["member_constraints"]["checks"]
+        missing_choices = [group for group in initial["choice_groups"] if not group["passed"]]
+        names = {RecommendationEligibilityPolicy.normalized_name(recipe) for recipe in menu}
+        excluded = set(state.rejected_recipe_ids)
+        candidates = [r for r in self._recipes(candidate_ids) if r.recipe_id not in excluded
+                      and RecommendationEligibilityPolicy.normalized_name(r) not in names
+                      and (checks["spicy_option"] or self.current_validator.spicy.spicy_option(r))
+                      and (checks["non_spicy_option"] or self.current_validator.spicy.evaluate(r)[0])
+                      and all(any(self.current_validator.matches_choice_ingredient(r, value) for value in group["values"])
+                              for group in missing_choices)]
+        options = []
+        shared = "SHARED_INGREDIENTS" in state.style_preferences
+        old_roles = [self._slot_role(dish) for dish in menu]
+        old_staples = [is_primary_staple(dish) for dish in menu]
+        old_cores = [SharedIngredientOptimizer.core_ingredients(dish) for dish in menu] if shared else []
+        kept_cores = [old_cores[:i] + old_cores[i + 1:] for i in range(len(old_cores))]
+        for candidate in candidates:
+            course = self.book.of(candidate).course
+            if course in {"DESSERT", "BEVERAGE", "PASTRY", "OTHER"}:
+                continue
+            staple = is_primary_staple(candidate)
+            role = self._slot_role(candidate)
+            core = SharedIngredientOptimizer.core_ingredients(candidate) if shared else set()
+            spice_evidence = self.current_validator.spicy.evaluate(candidate)[1] if not checks["spicy_option"] else {}
+            for slot, old in enumerate(menu):
+                if (invalid and old.recipe_id not in invalid) or old_staples[slot] != staple:
+                    continue
+                coverage = 0.0
+                if shared:
+                    _, covered = SharedIngredientOptimizer.shared_ingredients([*kept_cores[slot], core])
+                    if covered < 2:
+                        continue
+                    coverage = covered / len(menu)
+                    if coverage < minimum_coverage:
+                        continue
+                priority = (bool(missing_choices) and course != "MEAT_MAIN",
+                            not checks["spicy_option"] and not spice_evidence.get("spicy_ingredients"),
+                            not checks["spicy_option"] and not any(word in candidate.name for word in ("辣", "剁椒", "泡椒", "红油")),
+                            shared and coverage < .60, old_roles[slot] != role, self.book.of(old).course != course,
+                            -coverage)
+                options.append((priority, slot, candidate))
+        for _, slot, candidate in sorted(options, key=lambda option: option[0]):
+            trial = [*menu[:slot], candidate, *menu[slot + 1:]]
+            if not self._menu_satisfies(trial, intent):
+                continue
+            result = self.final_validator.validate(trial, profile, state)
+            if result["all_passed"] and result["style_checks_passed"]:
+                return [r.recipe_id for r in trial]
+        return []
 
     def _semantic_context(self, state: ConversationState, profile: dict[str, Any],
                           current_menu: list[Recipe]) -> dict[str, Any]:
@@ -574,6 +963,7 @@ class ConversationAgentService:
 
         deterministic_structure = bool(
             local.dish_group_counts or local.cardinality or local.exclude_categories or local.allow_categories
+            or local.member_constraints
         )
         if semantic_action and not deterministic_structure and (local.confidence < .8 or local.action in {
             IntentAction.INITIAL_PLAN, IntentAction.ADD_CONSTRAINT, IntentAction.UPDATE_CONSTRAINT,
@@ -736,6 +1126,14 @@ class ConversationAgentService:
         merged.style_preferences = list(dict.fromkeys(
             value for item in merged.style_preferences if (value := normalize_style(item))
         ))
+        if {"PRESENTABLE", "CHINESE_STYLE", "WESTERN_STYLE", "NO_WESTERN", "NO_CHINESE", "HOSTING"} & set(local.style_preferences):
+            merged.style_preferences = [v for v in merged.style_preferences
+                                        if v not in {"HOSTING", "PRESENTABLE", "CHINESE_STYLE", "WESTERN_STYLE", "HOME_STYLE",
+                                                     "NO_WESTERN", "NO_CHINESE"}
+                                        or v in local.style_preferences]
+        if ("HOT_SERVING" in local.style_preferences and "WARM_STOMACH" in merged.style_preferences
+                and not re.search(r"胃|肚|消化|暖身|暖和身", message)):
+            merged.style_preferences.remove("WARM_STOMACH")
         merged.desired_dish_types = list(dict.fromkeys(
             value for item in merged.desired_dish_types if (value := normalize_dish_type(item))
         ))
@@ -745,6 +1143,19 @@ class ConversationAgentService:
                       for value in group.get("values", [])}
         if choice_set:
             merged.include_ingredients = [value for value in merged.include_ingredients if value not in choice_set]
+
+        for context in merged.participant_contexts:
+            if "辣" in values(context.get("include_tastes")) + values(context.get("prefer_tastes")):
+                extend_unique(merged.member_constraints, ["MEMBER_SPICY"])
+            if "辣" in (context.get("exclude_tastes") or []):
+                extend_unique(merged.member_constraints, ["MEMBER_NO_SPICY"])
+        if {"MEMBER_SPICY", "MEMBER_NO_SPICY"} <= set(merged.member_constraints):
+            merged.include_tastes = [value for value in merged.include_tastes if value != "辣"]
+            merged.exclude_tastes = [value for value in merged.exclude_tastes if value != "辣"]
+            merged.spiciness_level = None
+            merged.patches = [patch for patch in merged.patches if not (patch.type == "TASTE" and "辣" in str(patch.value))]
+            semantic_excluded_tastes = bool(merged.exclude_tastes)
+            semantic_included_tastes = bool(merged.include_tastes)
 
         if merged.action in {IntentAction.INITIAL_PLAN, IntentAction.ADD_CONSTRAINT, IntentAction.UPDATE_CONSTRAINT}:
             if semantic_excluded_ingredients:
@@ -797,7 +1208,11 @@ class ConversationAgentService:
         reply_metrics: dict[str, float | None] = {"llm_ttft_ms": None, "llm_total_ms": 0.0}
         reply_error: str | None = None
 
-        if self.generate_model_reply and not local_provider:
+        grounded_taste = bool(response["intent"].get("taste_adjustments")
+                              or (state.pending_clarification or {}).get("kind") == "taste_direction")
+        if grounded_taste:
+            reply_provider = "GROUNDED"
+        if self.generate_model_reply and not local_provider and not grounded_taste:
             reply_context = {
                 "user_message": message,
                 "profile_constraints": {key: profile.get(key) for key in
@@ -808,12 +1223,13 @@ class ConversationAgentService:
                 "current_menu": [{"name": item.get("name"),
                                   "ingredients": list(item.get("ingredients", []))[:12],
                                   "estimated_minutes": item.get("estimated_minutes"),
-                                  "matched_evidence": item.get("evidence", {}).get("matched_preferences", [])}
+                                  "matched_evidence": item.get("matched_requirements", [])}
                                  for item in response.get("current_menu", [])],
                 "plan_diff": self._named_plan_diff(response.get("plan_diff", {})),
                 "validation": response.get("validation"),
                 "constraint_validation": {
                     "all_passed": response.get("constraint_validation", {}).get("all_passed"),
+                    "style_checks": response.get("constraint_validation", {}).get("style_checks", {}),
                     "estimated_total_minutes": response.get("constraint_validation", {}).get("estimated_total_minutes"),
                     "total_time_passed": response.get("constraint_validation", {}).get("total_time_passed"),
                 },
@@ -830,13 +1246,13 @@ class ConversationAgentService:
                     logger.warning("llm_reply_rejected reason=unvalidated_recipe_reference")
             except Exception as exc:
                 reply_error = type(exc).__name__
-                logger.warning("response_generator_provider=QWEN failed; fallback=TEMPLATE", exc_info=True)
+                logger.warning("response generator failed; fallback=TEMPLATE", exc_info=True)
 
-        if self.require_llm and self.generate_model_reply and reply_provider != provider_name:
+        if self.require_llm and self.generate_model_reply and not grounded_taste and reply_provider != provider_name:
             self.store.replace(state.conversation_id, state_checkpoint)
             reason = reply_error or "EMPTY_MODEL_REPLY"
             raise LLMRequiredError(
-                f"本轮千问回答生成失败，菜单与对话状态已回滚，未使用本地模板替代：{reason}"
+                f"本轮模型回答生成失败，菜单与对话状态已回滚：{reason}"
             )
 
         state.conversation_history.append({"role": "user", "content": message})
@@ -915,21 +1331,24 @@ class ConversationAgentService:
 
     def _response(self, conversation_id: str, profile: dict[str, Any], message: str, state: ConversationState,
                   intent: ConversationIntent, old_ids: list[str], new_ids: list[str], base: dict[str, Any] | None,
-                  state_before: dict[str, Any], previous_validation: dict[str, Any] | None = None) -> dict[str, Any]:
+                  state_before: dict[str, Any], previous_validation: dict[str, Any] | None = None,
+                  final_validation: dict[str, Any] | None = None) -> dict[str, Any]:
         kept = [x for x in old_ids if x in new_ids]
         removed = [x for x in old_ids if x not in new_ids]
         added = [x for x in new_ids if x not in old_ids]
+        recipes = self._recipes(new_ids)
+        constraint_validation = final_validation if final_validation is not None else self.final_validator.validate(recipes, profile, state)
         menu = [self.recommender._menu_item(x, profile, message, [str(v) for v in profile.get("过敏食材", [])], [], [])
-                for x in self._recipes(new_ids)]
-        for item, recipe in zip(menu, self._recipes(new_ids)):
+                for x in recipes]
+        for item, recipe in zip(menu, recipes):
             dish_profile = self.book.of(recipe)
             item["course"] = dish_profile.course
             item["course_label"] = COURSE_LABELS.get(dish_profile.course, "其他")
+            item["matched_requirements"] = self.current_validator.matched_requirements(recipe, state, constraint_validation)
         changed_count = max(len(removed), len(added))
         diff = {"kept": kept, "removed": removed, "added": added, "changed_count": changed_count,
                 "change_count": changed_count,
                 "kept_count": len(kept), "minimal_change_score": len(kept) / len(old_ids) if old_ids else 1.0}
-        constraint_validation = self.final_validator.validate(self._recipes(new_ids), profile, state)
         inventory_shortage = (
             state.ingredient_policy == "ONLY_AVAILABLE"
             and not constraint_validation.get("available_ingredients_coverage_passed", True)
@@ -944,12 +1363,22 @@ class ConversationAgentService:
             constraint_validation=constraint_validation,
             inventory_shortage=inventory_shortage,
         )
+        if (recipes and not intent.needs_clarification and constraint_validation["all_passed"]
+                and (state.max_total_time_minutes or state.max_dish_time_minutes or "LOW_COMPLEXITY" in state.style_preferences)
+                and (added or intent.max_total_time_minutes or intent.max_dish_time_minutes)):
+            prepared = list(dict.fromkeys(item for recipe in recipes
+                            for item in self.response_formatter.prepared_bases(recipe)))
+            if prepared:
+                assistant += "这套做法需要手边已有" + "、".join(prepared) + "，从生料开始还要另算时间。"
         validation = {"allergen_passed": all(not any(x["type"] == "ALLERGEN" for x in dish["violations"])
                                               for dish in constraint_validation["dish_results"]),
                       "taboo_ingredients_passed": all(not any(x["type"] == "EXCLUDE_INGREDIENT" for x in dish["violations"])
                                                       for dish in constraint_validation["dish_results"]),
                       "recipe_authenticity_passed": self.recommender.authenticity.validate(self._recipes(new_ids))}
-        response = {"conversation_id": conversation_id, "assistant_message": assistant,
+        participant_count = state.people_count or int(profile.get("participant_count") or 1)
+        intake = NutritionCalculator().calculate(recipes, diners(profile, participant_count, state.participant_contexts),
+                                                 state.meal_type or meal_from_query(message))
+        response = {"conversation_id": conversation_id, "assistant_message": assistant, "intake_plan": intake,
                 "intent": intent.model_dump(mode="json"), "effective_constraints": self._effective_constraints(state),
                 "current_menu": menu, "menu": menu, "plan_diff": diff, "menu_version": state.menu_version,
                 "needs_clarification": intent.needs_clarification or inventory_shortage,
@@ -963,13 +1392,12 @@ class ConversationAgentService:
                 "active_requirements": [x["message"] for x in state.events if x.get("active", True)],
                 "menu_structure": self._menu_structure(new_ids, state),
                 "suggestions": self._next_suggestions(state, self._recipes(new_ids))}
-        if profile.get("_planning_mode") in {"GROUP_QUERY_ONLY", "HOUSEHOLD_SHARED_MEAL"} or (state.people_count or 0) > 1:
-            participant_count = state.people_count or int(profile.get("participant_count", 1))
+        if profile.get("_planning_mode") == "HOUSEHOLD_SHARED_MEAL" or (state.people_count or 0) > 1:
             response.update({
                 "participant_count": participant_count,
-                "planning_mode": ("GROUP_QUERY_ONLY_CONVERSATION" if profile.get("_planning_mode") == "GROUP_QUERY_ONLY"
-                                  else "PROFILE_AWARE_MULTI_PERSON_CONVERSATION"),
-                "group_analysis": self._group_analysis(self._recipes(new_ids), participant_count, state),
+                "planning_mode": "HOUSEHOLD_SHARED_MEAL",
+                "meal_analysis": self._meal_analysis(self._recipes(new_ids), participant_count, state,
+                                                    constraint_validation["member_constraints"]["checks"], intake),
                 "optimization": (base or {}).get("optimization", {}),
             })
         return response
@@ -1022,8 +1450,9 @@ class ConversationAgentService:
             values.append("回到上一版")
         return list(dict.fromkeys(values))[:4]
 
-    def _group_analysis(self, menu: list[Recipe], participant_count: int,
-                        state: ConversationState) -> dict[str, Any]:
+    def _meal_analysis(self, menu: list[Recipe], participant_count: int,
+                        state: ConversationState, validated_members: dict[str, bool] | None = None,
+                        intake: dict[str, Any] | None = None) -> dict[str, Any]:
         dish_classification: list[dict[str, Any]] = []
         temperature_classification: list[dict[str, Any]] = []
         method_classification: list[dict[str, Any]] = []
@@ -1068,21 +1497,17 @@ class ConversationAgentService:
                 "name": recipe.name,
                 "methods": dish_methods,
             })
-        spicy_results = [self.current_validator.spicy.evaluate(recipe)[0] for recipe in menu]
-        needs_spicy_choice = "MEMBER_SPICY" in state.member_constraints
-        needs_non_spicy_choice = "MEMBER_NO_SPICY" in state.member_constraints
+        if validated_members is None:
+            validated_members = self.current_validator.validate_members(menu, state)["checks"]
         member_checks = {
-            "spicy_option_available": (not needs_spicy_choice) or any(not passed for passed in spicy_results),
-            "non_spicy_option_available": (not needs_non_spicy_choice) or any(spicy_results),
+            "spicy_option_available": validated_members["spicy_option"],
+            "non_spicy_option_available": validated_members["non_spicy_option"],
         }
         qualitative = self.qualitative_nutrition.evaluate(menu, state.health_goals)
         ingredient_reuse = SharedIngredientOptimizer.reuse_coverage(menu)
-        per_person = [
-            {"participant": f"guest-{index}", "mode": "EQUAL_SHARE_QUALITATIVE",
-             "assessment": qualitative["summary"], "quantitative_available": False,
-             "reason": "正式菜谱未提供可验证份量及营养数值，不生成伪精确摄入量。"}
-            for index in range(1, participant_count + 1)
-        ]
+        if intake is None:
+            intake = NutritionCalculator().calculate(menu, diners({}, participant_count, state.participant_contexts),
+                                                     state.meal_type)
         return {
             "constraint_satisfaction": all(member_checks.values()),
             "member_checks": member_checks,
@@ -1104,10 +1529,11 @@ class ConversationAgentService:
                 **ingredient_reuse,
                 "requested": "SHARED_INGREDIENTS" in state.style_preferences,
                 "target": .60 if "SHARED_INGREDIENTS" in state.style_preferences else None,
+                "minimum_covered_dishes": 2 if "SHARED_INGREDIENTS" in state.style_preferences else None,
                 "metric": "菜单中至少共享一种非基础调味食材的菜品覆盖率",
             },
-            "nutrition_by_participant": per_person,
-            "nutrition_confidence": 0.0,
+            "nutrition_by_participant": intake["participants"],
+            "nutrition_confidence": intake["coverage"],
             "meal_structure": qualitative,
         }
 
@@ -1133,15 +1559,7 @@ class ConversationAgentService:
 
     @staticmethod
     def _temperature_classification(recipe: Recipe) -> tuple[str, list[str]]:
-        cold_terms = ("凉拌", "冷盘", "冷菜", "沙拉", "刺身", "生腌", "冰镇", "冰淇淋", "凉粉", "冷面")
-        hot_terms = ("蒸", "煮", "炒", "炖", "焖", "烤", "煎", "炸", "烧", "焗", "汆", "烫", "煲")
-        cold_evidence = [term for term in cold_terms if term in recipe.name]
-        if cold_evidence:
-            return "COLD", cold_evidence
-        hot_evidence = [method for method in ConversationAgentService._dish_methods(recipe) if method in hot_terms]
-        if not hot_evidence and any(term in recipe.name for term in ("饺", "包子", "馒头", "粥", "汤", "羹")):
-            hot_evidence = ["热食菜名"]
-        return ("HOT", hot_evidence) if hot_evidence else ("UNKNOWN", [])
+        return temperature(recipe)
 
     @staticmethod
     def _dish_methods(recipe: Recipe) -> list[str]:
@@ -1320,7 +1738,7 @@ class ConversationAgentService:
         required = max(required, missing_ingredients)
         if any(
             not any(self.current_validator.supports_style(recipe, style) for recipe in menu)
-            for style in state.style_preferences
+            for style in state.style_preferences if style in STYLE_LABELS
         ):
             required = max(required, 1)
         for raw in state.count_constraints:
@@ -1355,25 +1773,23 @@ class ConversationAgentService:
 
     @staticmethod
     def _hard_commit_passed(validation: dict[str, Any]) -> bool:
-        blocking_types = {"ALLERGEN", "EXCLUDE_INGREDIENT", "EXCLUDE_CATEGORY", "MEAL_TYPE"}
+        blocking_types = {"ALLERGEN", "EXCLUDE_TASTE", "EXCLUDE_INGREDIENT", "EXCLUDE_CATEGORY", "EXCLUDED_CUISINE", "MEAL_TYPE", "HOT_SERVING"}
         hard_dishes_pass = all(
             not any(item.get("type") in blocking_types for item in dish.get("violations", []))
             for dish in validation.get("dish_results", [])
         )
         member = validation.get("member_constraints", {}) or {}
         member_checks = member.get("checks", {}) or {}
-        # "桌上没有辣菜给想吃辣的那位"只是口味没照顾全，不该把整轮对话回滚掉——
-        # 回滚会连"一个人想吃辣"这句要求一起丢掉，用户再说一遍还是一样。
-        # 真正必须拦的是"有人一点辣都不碰，桌上却全是辣菜"。这一条由
-        # restricted_member_option 表达，它在家人明确忌辣时才出现。
-        member_blocked = member_checks.get("restricted_member_option") is False
         return bool(
             hard_dishes_pass
             and validation.get("recommendation_eligibility_passed", True)
+            and validation.get("desired_tastes_passed", True)
             and validation.get("count_constraints_passed", True)
             and validation.get("dish_count_passed", True)
             and validation.get("menu_blueprint", {}).get("passed", True)
-            and not member_blocked
+            and all(member_checks.get(key, True) for key in ("restricted_member_option", "spicy_option", "non_spicy_option"))
+            and all(group["passed"] for group in validation.get("choice_groups", []))
+            and validation.get("ingredient_reuse_passed", True)
             and validation.get("total_time_passed", True)
         )
 
@@ -1390,12 +1806,12 @@ class ConversationAgentService:
                 protected.add(supporters[0].recipe_id)
         for choice_group in state.choice_groups:
             supporters = [recipe for recipe in menu if any(
-                self.recommender._has_ingredient(recipe, str(value))
+                self.current_validator.matches_choice_ingredient(recipe, str(value))
                 for value in choice_group.get("values", [])
             )]
             if len(supporters) == 1:
                 protected.add(supporters[0].recipe_id)
-        for style in state.style_preferences:
+        for style in sorted(state.style_preferences & STYLE_LABELS.keys()):
             supporters = [
                 recipe for recipe in menu if self.current_validator.supports_style(recipe, style)
             ]
@@ -1403,7 +1819,7 @@ class ConversationAgentService:
                 protected.add(supporters[0].recipe_id)
         replaceable = [recipe for recipe in reversed(menu) if recipe.recipe_id not in protected]
         for recipe in replaceable:
-            if intent.include_tastes and not any(x in recipe.taste_tags or x in (recipe.labels_raw or "") for x in intent.include_tastes):
+            if intent.include_tastes and self._swap_role(recipe) in {"MEAT_MAIN", "VEG_SIDE"} and not any(matches_taste(recipe, x) for x in intent.include_tastes):
                 return recipe.recipe_id
             if intent.include_ingredients and not any(self.recommender._has_ingredient(recipe, x) for x in intent.include_ingredients):
                 return recipe.recipe_id
@@ -1460,11 +1876,21 @@ class ConversationAgentService:
         """
         meal = state.meal_type
         course = self.book.of(recipe).course
+        if (state.menu_blueprint.get("NON_SOUP") and state.menu_blueprint.get("SOUP")
+                and course == "SOUP" and any(s in recipe.ingredients_raw for s in ("冰糖", "红糖", "蜂蜜", "白糖", "砂糖"))
+                and ("FRUIT" in self.qualitative_nutrition.categories(recipe)
+                     or any(s in recipe.name for s in ("银耳", "雪耳", "桃胶", "莲子", "红枣", "绿豆", "甜羹", "糖水")))
+                and not any(s in recipe.ingredients_raw for s in ("盐", "高汤", "排骨", "鸡肉", "瘦肉"))
+                and "甜" not in state.desired_tastes
+                and not any(self.recommender._has_ingredient(recipe, item) for item in state.desired_ingredients)):
+            return False
+        if "LOW_COMPLEXITY" in state.style_preferences and not simple_preparation(recipe):
+            return False
         requested = self._requested_forms(state)
         if course == "OTHER":
             # 原料、酱料、设备程序不是一道菜，任何餐次都不上桌。
             return course in requested
-        if not meal or meal == "早餐":
+        if not meal or meal == "早餐" or (meal == "夜宵" and self.current_validator.fits_meal(recipe, meal)):
             return True
         if course not in DINNER_FORBIDDEN_COURSES:
             return True
@@ -1484,9 +1910,29 @@ class ConversationAgentService:
             return 2
         return count
 
+    @staticmethod
+    def _recent_recipe_counts(profile: dict[str, Any], state: ConversationState) -> dict[str, int]:
+        """提取账号近期推荐频次（自动排除当前会话菜品，保证同会话多轮最小修改与评测无历史零影响）。"""
+        raw = profile.get("_recent_recipe_counts")
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        session_ids = set(state.current_menu)
+        for snap in state.menu_history:
+            session_ids.update(snap)
+        counts: dict[str, int] = {}
+        for recipe_id, count in raw.items():
+            rid = str(recipe_id)
+            try:
+                times = int(count)
+            except (TypeError, ValueError):
+                continue
+            if rid and times > 0 and rid not in session_ids:
+                counts[rid] = times
+        return counts
+
     def _rank_candidates(self, ids: list[str], intent: ConversationIntent, state: ConversationState,
                          profile: dict[str, Any]) -> list[str]:
-        recipes = self._recipes(ids)
+        recipes = self._without_swapped_dishes(self._recipes(ids), state)
         total_cap = (state.max_total_time_minutes - max(0, self._effective_dish_count(state) - 1) * 3
                      if state.max_total_time_minutes is not None else None)
         condiment_suffixes = ("酱", "蘸料", "调味汁", "油醋汁", "辣椒油")
@@ -1518,34 +1964,26 @@ class ConversationAgentService:
         wanted_categories = ([category for category, _ in ontology.detect_mentions(message_text)]
                              if ontology is not None and message_text else [])
 
+        dish_styles = state.style_preferences & STYLE_LABELS.keys()
+        cuisine = preferred_cuisine(state.style_preferences)
+
         def score(recipe: Recipe) -> int:
-            value = 10 * sum(x in recipe.taste_tags or x in (recipe.labels_raw or "") for x in wanted_tastes)
+            value = 10 * sum(matches_taste(recipe, taste) for taste in wanted_tastes)
             value += 10 * sum(self.recommender._has_ingredient(recipe, x) for x in wanted_ingredients)
             if wanted_categories:
                 value += 12 * sum(ontology.matches(recipe, category) for category in wanted_categories)
             for group in state.choice_groups:
                 if group.get("operator") == "ANY_OF" and any(
-                    self.recommender._has_ingredient(recipe, str(target)) for target in group.get("values", [])
+                    self.current_validator.matches_choice_ingredient(recipe, str(target)) for target in group.get("values", [])
                 ):
                     value += 20
             if "LOW_COMPLEXITY" in state.style_preferences: value += max(0, 30-recipe.estimated_cooking_time)//5
-            if "HOME_STYLE" in state.style_preferences and "家常" in recipe.document: value += 3
-            if "LIGHT" in state.style_preferences and any(x in recipe.document for x in ("清淡", "清爽")): value += 3
-            if "LIGHT_FRESH" in state.style_preferences:
-                value += 6 * sum(x in recipe.document for x in ("清淡", "清爽", "凉拌", "白灼", "清蒸"))
-            if "SUMMER_FRIENDLY" in state.style_preferences:
-                value += 5 * sum(x in recipe.document for x in ("清爽", "凉拌", "白灼", "黄瓜", "冬瓜"))
-            if "WARM_STOMACH" in state.style_preferences and any(x in recipe.document for x in ("粥", "汤", "羹", "炖")): value += 3
-            if "SOFT_TEXTURE" in state.style_preferences and any(x in recipe.document for x in ("粥", "羹", "蒸", "炖", "软")): value += 3
-            if "BLOOD_QI_SUPPORT" in state.style_preferences:
-                value += 4 * sum(x in recipe.document for x in ("红枣", "红豆", "牛肉", "瘦肉", "猪肝", "菠菜", "木耳"))
-            if "FAT_LOSS" in state.style_preferences:
-                value += 5 * sum(x in recipe.document for x in ("减脂", "清蒸", "白灼", "蔬菜", "鸡胸"))
-            if "PRESENTABLE" in state.style_preferences and any(x in recipe.document for x in ("宴请", "节日", "家宴")): value += 4
-            if "HOT_SERVING" in state.style_preferences and self._temperature_classification(recipe)[0] == "HOT": value += 8
+            value += 8 * sum(self.current_validator.supports_style(recipe, style) for style in dish_styles)
+            if cuisine and self.current_validator.supports_style(recipe, cuisine):
+                value += 48
             if "MILD_SIDE_DISH" in state.style_preferences and RecommendationEligibilityPolicy.is_side_dish(recipe):
                 value += 8 if self.current_validator.spicy.evaluate(recipe)[0] else -12
-                value += 4 * sum(x in recipe.document for x in ("清淡", "清爽", "凉拌", "白灼"))
+                value += 4 * self.current_validator.supports_style(recipe, "LIGHT")
             if "SOUP" in state.desired_dish_types and RecommendationEligibilityPolicy.is_soup(recipe): value += 12
             if "NOODLE" in state.desired_dish_types and RecommendationEligibilityPolicy.is_noodle(recipe): value += 12
             if "SIDE_DISH" in state.desired_dish_types and RecommendationEligibilityPolicy.is_side_dish(recipe): value += 6
@@ -1558,39 +1996,41 @@ class ConversationAgentService:
                 if not matched:
                     value -= 10
             if state.meal_type:
-                value += 30 if state.meal_type in recipe.meal_tags else (2 if not recipe.meal_tags else -30)
+                value += 30 if self.current_validator.fits_meal(recipe, state.meal_type) else (2 if not recipe.meal_tags else -30)
             value += 40 * sum(
                 recipe_matches_dish_group(recipe, group)
                 for group, expected in state.dish_group_counts.items() if expected > 0
             )
             return value
-        return [x.recipe_id for x in sorted(allowed, key=lambda x: (-score(x), ids.index(x.recipe_id)))]
+        recent_counts = self._recent_recipe_counts(profile, state)
+        if not recent_counts:
+            return [x.recipe_id for x in sorted(allowed, key=lambda x: (-score(x), ids.index(x.recipe_id)))]
+
+        def ranked_key(recipe: Recipe) -> tuple[int, int, int]:
+            recent = recent_counts.get(recipe.recipe_id, 0)
+            # 温和软降权：出现 1 次扣 6 分、多次封顶扣 12 分，优先轮换同档次高分新菜且绝不压过硬偏好/餐次/冰箱匹配。
+            soft_penalty = min(recent, 2) * 6
+            return (-(score(recipe) - soft_penalty), recent, ids.index(recipe.recipe_id))
+
+        return [x.recipe_id for x in sorted(allowed, key=ranked_key)]
 
     def _menu_satisfies(self, menu: list[Recipe], intent: ConversationIntent) -> bool:
         base = (not intent.include_ingredients or all(any(self.recommender._has_ingredient(x, target) for x in menu)
                                                       for target in intent.include_ingredients)) and (
-            not intent.include_tastes or all(any(target in x.taste_tags or target in (x.labels_raw or "") for x in menu)
+            not intent.include_tastes or all(any(matches_taste(x, target) for x in menu)
                                              for target in intent.include_tastes))
         if not base:
             return False
-        evidence_terms = {
-            "HOME_STYLE": ("家常",), "LIGHT_FRESH": ("清淡", "清爽", "白灼", "清蒸"),
-            "BLOOD_QI_SUPPORT": ("红枣", "红豆", "牛肉", "瘦肉", "猪肝", "菠菜", "木耳"),
-            "FAT_LOSS": ("减脂", "清蒸", "白灼", "鸡胸", "蔬菜"),
-            "WARM_STOMACH": ("粥", "汤", "羹", "炖"), "HOT_SERVING": ("蒸", "煮", "炖", "热"),
-        }
-        return all(
-            style not in evidence_terms or any(any(term in recipe.document for term in evidence_terms[style])
-                                               for recipe in menu)
-            for style in intent.style_preferences
-        )
+        return all(any(self.current_validator.supports_style(recipe, style) for recipe in menu)
+                   for style in intent.style_preferences if style in STYLE_LABELS)
 
     def _effective_query(self, state: ConversationState, message: str) -> str:
         style_terms = {
             "LOW_COMPLEXITY": "简单快手", "HOME_STYLE": "家常", "LIGHT_FRESH": "清爽",
             "BLOOD_QI_SUPPORT": "补气血", "SHARED_INGREDIENTS": "食材共用", "SOFT_TEXTURE": "软烂",
             "WARM_STOMACH": "暖胃", "LIGHT": "清淡", "BALANCED": "营养均衡",
-            "MILD_SIDE_DISH": "清淡不抢味的小菜", "PRESENTABLE": "适合待客有仪式感",
+            "MILD_SIDE_DISH": "清淡不抢味的小菜", "PRESENTABLE": "适合精致摆盘",
+            "HOSTING": "宴客菜", "WESTERN_STYLE": "西式风味", "CHINESE_STYLE": "中式风味",
             "PACKABLE": "适合携带",
         }
         style_query = " ".join(style_terms.get(value, value) for value in state.style_preferences)
@@ -1657,7 +2097,8 @@ class ConversationAgentService:
             entity = {"INCLUDE_INGREDIENT": "INGREDIENT", "EXCLUDE_INGREDIENT": "INGREDIENT",
                       "INCLUDE_TASTE": "TASTE", "EXCLUDE_TASTE": "TASTE",
                       "HEALTH_GOAL": "HEALTH_ATTRIBUTE", "STYLE": "STYLE"}[kind]
-            result.extend({"type": kind, "value": x, "active": True, "source": "conversation"}
+            result.extend({"type": kind, "value": x, "active": True, "source": "conversation",
+                           **({"label": STYLE_LABELS[x]} if kind == "STYLE" and x in STYLE_LABELS else {})}
                           for x in sorted(values) if (entity, str(x)) not in tracked)
         if state.meal_type and ("MEAL_TYPE", "MEAL_TYPE") not in tracked:
             result.append({"type": "MEAL_TYPE", "value": state.meal_type, "active": True, "source": "conversation"})
@@ -1684,6 +2125,24 @@ class ConversationAgentService:
     def _recipes(self, ids: list[str]) -> list[Recipe]:
         return [x for recipe_id in ids if (x := self.repository.get(recipe_id)) is not None]
 
+    def _without_swapped_dishes(self, pool: list[Recipe], state: ConversationState) -> list[Recipe]:
+        """按本餐已提交的换菜记录去重，同名菜的不同来源也一起排除。"""
+        removed_ids: set[str] = set()
+        next_menu = state.current_menu
+        for version in reversed(state.menu_history):
+            previous_menu = version["menu"]
+            if (version.get("delta") or {}).get("taste_change") or version.get("reason") in {
+                IntentAction.REPLACE_ONE, IntentAction.REPLACE_SPECIFIC_DISH, IntentAction.REPLACE_MATCHING_DISHES,
+                IntentAction.REJECT_DISH, IntentAction.REJECT_PLAN, IntentAction.REPLAN_ALL, IntentAction.REMOVE_DISH,
+            }:
+                removed_ids.update(set(previous_menu).difference(next_menu))
+            next_menu = previous_menu
+        if not removed_ids:
+            return pool
+        name = RecommendationEligibilityPolicy.normalized_name
+        removed_names = {name(recipe) for recipe in self._recipes(list(removed_ids))}
+        return [recipe for recipe in pool if name(recipe) not in removed_names]
+
     def _structural_pool(self, candidate_ids: list[str], head: int = 400,
                          per_course: int = 40) -> list[Recipe]:
         """相关度前列 + 每个菜品角色各补若干代表，保证任何结构都凑得齐。"""
@@ -1705,15 +2164,13 @@ class ConversationAgentService:
     def _allowed_recipes(self, pool: list[Recipe], profile: dict[str, Any],
                          state: ConversationState, cap: int = 0) -> list[Recipe]:
         """兜底池也要过一遍安全与场景校验，否则会把"冰箱里没有的菜"塞回菜单。"""
-        allergens = profile.get("过敏食材") or []
-        if (not allergens and state.ingredient_policy != "ONLY_AVAILABLE"
-                and not state.excluded_ingredients and not state.excluded_categories
-                and not state.excluded_tastes):
-            # 没有"只能用现有食材"、忌口和过敏时，单菜校验几乎必然通过，不必逐条跑。
-            return pool[:cap] if cap else pool
+        pool = self._without_swapped_dishes(pool, state)
         result = [recipe for recipe in pool
                   if self._meal_form_allowed(recipe, state)
                   and self.current_validator.validate([recipe], profile, state).passed]
+        recent_counts = self._recent_recipe_counts(profile, state)
+        if recent_counts:
+            result.sort(key=lambda recipe: recent_counts.get(recipe.recipe_id, 0))
         return result[:cap] if cap else result
 
     def _select_initial(self, candidate_ids: list[str], state: ConversationState,
@@ -1772,7 +2229,7 @@ class ConversationAgentService:
             if group.get("operator") != "ANY_OF":
                 continue
             match = next((recipe for recipe in allowed if recipe not in pinned and any(
-                self.recommender._has_ingredient(recipe, str(target)) for target in group.get("values", [])
+                self.current_validator.matches_choice_ingredient(recipe, str(target)) for target in group.get("values", [])
             )), None)
             if match is not None:
                 pinned.append(match)
@@ -1790,6 +2247,11 @@ class ConversationAgentService:
                             wants_staple=bool(state.desired_dish_types & {"NOODLE", "STAPLE"}),
                             requested_forms=self._requested_forms(state),
                             blueprint=blueprint)
+        if (not blueprint and preferred_cuisine(state.style_preferences) == "WESTERN_STYLE"
+                and any(self.book.of(r).course == "COLD" and "沙拉" in r.name
+                        and "VEGETABLE" in self.qualitative_nutrition.categories(r) for r in allowed)):
+            slots = [replace(slot, course="COLD", allow=("COLD", "VEG_SIDE")) if slot.course == "VEG_SIDE"
+                     else slot for slot in slots]
         if structured:
             slot_total = sum(slot.count for slot in slots)
             if slot_total:
@@ -1800,9 +2262,21 @@ class ConversationAgentService:
             # "四菜一汤"是 5 道：模板只给 4 个位子，必须按蓝图把汤位和菜位补出来，
             # 否则会出现"答应四菜一汤、端上来四个菜没有汤"。
             slots = grow_slots(slots, count, need_soup=bool(blueprint.get("SOUP")))
-        styles = {style for style in state.style_preferences
-                  if style in {"HOME_STYLE", "LIGHT_FRESH", "LIGHT", "BLOOD_QI_SUPPORT", "FAT_LOSS",
-                               "WARM_STOMACH", "HOT_SERVING", "PRESENTABLE", "SOFT_TEXTURE"}}
+        styles = state.style_preferences & STYLE_LABELS.keys()
+        if (state.meal_type == "早餐" and time_limit and time_limit <= 15 and count == 2
+                and not pinned and not blueprint and not self._requested_forms(state)):
+            # 一碗含蛋白质的粥饭已经占了主食位，剩下的一道可以留给快手蔬菜。
+            staple = next((r for r in allowed if "早餐" in r.meal_tags and is_primary_staple(r)
+                           and "PROTEIN" in self.qualitative_nutrition.categories(r)), None)
+            sides = [r for r in allowed if self._is_mild_vegetable_side(r)]
+            if staple and sides:
+                pinned.extend((staple, max(sides, key=self._side_lightness)))
+        if (state.meal_type == "夜宵" and styles & {"HOT_SERVING", "WARM_STOMACH"}
+                and not pinned and not (state.desired_tastes or self._requested_forms(state))):
+            warm = [r for r in allowed if self.current_validator.supports_style(r, "WARM_STOMACH")]
+            if warm:
+                staple = next((r for r in warm if self.book.of(r).course in {"PORRIDGE", "NOODLE", "DUMPLING"}), None)
+                pinned.append(staple or warm[0])
         style_ids = ({recipe.recipe_id for recipe in candidates
                       if any(self.current_validator.supports_style(recipe, style) for style in styles)}
                      if styles else set())
@@ -1900,7 +2374,7 @@ class ConversationAgentService:
 
     def _select_balanced_group_initial(self, candidate_ids: list[str], count: int,
                                        state: ConversationState) -> list[str]:
-        """Preserve retrieval relevance while avoiding an all-meat opening banquet menu."""
+        """Preserve retrieval relevance while avoiding an all-meat initial family menu."""
         candidates = self._recipes(candidate_ids[:500])
         meat_target = max(1, round(count * .57))
         vegetarian_target = max(1, count - meat_target)
@@ -1964,6 +2438,18 @@ class ConversationAgentService:
         if course == "VEG_SIDE":
             return "VEG_SIDE"
         return "MEAT_MAIN" if self._animal_ingredient_evidence(recipe) else "VEG_SIDE"
+
+    def _swap_role(self, recipe: Recipe) -> str:
+        role = self._slot_role(recipe)
+        if recipe.name.endswith(("饺", "饺子", "馄饨", "云吞", "锅贴")):
+            return "STAPLE"
+        if role == "COLD":
+            # 凉菜是上桌温度。沙拉可换烤蔬菜，但口水鸡仍应换一道主菜。
+            if ("沙拉" in recipe.name and "VEGETABLE" in self.qualitative_nutrition.categories(recipe)
+                    or not self._animal_ingredient_evidence(recipe)):
+                return "VEG_SIDE"
+            return "MEAT_MAIN"
+        return role
 
     def _refill_vacated_roles(self, old_ids: list[str], new_ids: list[str],
                               candidate_ids: list[str], invalid_ids: set[str],
@@ -2065,13 +2551,17 @@ class ConversationAgentService:
         """
         protected: set[str] = set()
         if "MEMBER_SPICY" in state.member_constraints:
-            spicy = [recipe for recipe in menu if not self.current_validator.spicy.evaluate(recipe)[0]]
+            spicy = [recipe for recipe in menu if self.current_validator.spicy.spicy_option(recipe)]
             if len(spicy) == 1:
                 protected.add(spicy[0].recipe_id)
         if "MEMBER_NO_SPICY" in state.member_constraints:
             mild = [recipe for recipe in menu if self.current_validator.spicy.evaluate(recipe)[0]]
             if len(mild) == 1:
                 protected.add(mild[0].recipe_id)
+        for taste in state.desired_tastes:
+            matches = [r.recipe_id for r in menu if matches_taste(r, taste)]
+            if len(matches) == 1:
+                protected.add(matches[0])
         return protected
 
     def _keep_best_shared_menu(self, new_ids: list[str], snapshot: list[str],
@@ -2186,7 +2676,11 @@ class ConversationAgentService:
                     if structure_score <= current_score:
                         continue
                     same_dish_class = old_is_meat == bool(self._animal_ingredient_evidence(candidate))
+                    vegetable_side = ("VEGETABLE" in current["missing_categories"]
+                                      and candidate_course in {"VEG_SIDE", "COLD"}
+                                      and "VEGETABLE" in self.qualitative_nutrition.categories(candidate))
                     score = (structure_score * 1000 + int(bool(assessment["balanced"])) * 100
+                             + int(vegetable_side) * 65 + int(candidate_course == old_course) * 40
                              + int(same_dish_class) * 20
                              - candidate_order.get(candidate.recipe_id, 9999) * .03)
                     if best is None or score > best[0]:
@@ -2319,11 +2813,11 @@ class ConversationAgentService:
         for group in state.choice_groups:
             values = [str(value) for value in group.get("values", [])]
             if group.get("operator") != "ANY_OF" or any(
-                self.recommender._has_ingredient(recipe, value) for recipe in result for value in values
+                self.current_validator.matches_choice_ingredient(recipe, value) for recipe in result for value in values
             ):
                 continue
             candidate = next((recipe for recipe in allowed if recipe not in result and any(
-                self.recommender._has_ingredient(recipe, value) for value in values
+                self.current_validator.matches_choice_ingredient(recipe, value) for value in values
             )), None)
             if candidate is not None:
                 add_or_replace(candidate)
@@ -2342,10 +2836,10 @@ class ConversationAgentService:
                     ))
 
         if "MEMBER_SPICY" in state.member_constraints and not any(
-            not self.current_validator.spicy.evaluate(recipe)[0] for recipe in result
+            self.current_validator.spicy.spicy_option(recipe) for recipe in result
         ):
             spicy = next((recipe for recipe in allowed if recipe not in result
-                          and not self.current_validator.spicy.evaluate(recipe)[0]), None)
+                          and self.current_validator.spicy.spicy_option(recipe)), None)
             if spicy is not None:
                 add_or_replace(spicy)
         if "MEMBER_NO_SPICY" in state.member_constraints and not any(
@@ -2356,7 +2850,7 @@ class ConversationAgentService:
             if mild is not None:
                 add_or_replace(mild)
 
-        for style in state.style_preferences:
+        for style in sorted(state.style_preferences & STYLE_LABELS.keys()):
             if any(self.current_validator.supports_style(recipe, style) for recipe in result):
                 continue
             supporter = next((recipe for recipe in allowed if recipe not in result
@@ -2388,18 +2882,18 @@ class ConversationAgentService:
                 semantic_protected.add(supporters[0].recipe_id)
         for group in state.choice_groups:
             supporters = [recipe for recipe in result if any(
-                self.recommender._has_ingredient(recipe, str(value)) for value in group.get("values", [])
+                self.current_validator.matches_choice_ingredient(recipe, str(value)) for value in group.get("values", [])
             )]
             if len(supporters) == 1:
                 semantic_protected.add(supporters[0].recipe_id)
-        for style in state.style_preferences:
+        for style in sorted(state.style_preferences & STYLE_LABELS.keys()):
             supporters = [recipe for recipe in result if self.current_validator.supports_style(recipe, style)]
             if len(supporters) == 1:
                 semantic_protected.add(supporters[0].recipe_id)
         if soup_target is not None:
             semantic_protected.update(recipe.recipe_id for recipe in result
                                       if RecommendationEligibilityPolicy.is_soup(recipe))
-        spicy_supporters = [recipe for recipe in result if not self.current_validator.spicy.evaluate(recipe)[0]]
+        spicy_supporters = [recipe for recipe in result if self.current_validator.spicy.spicy_option(recipe)]
         mild_supporters = [recipe for recipe in result if self.current_validator.spicy.evaluate(recipe)[0]]
         if "MEMBER_SPICY" in state.member_constraints and len(spicy_supporters) == 1:
             semantic_protected.add(spicy_supporters[0].recipe_id)
@@ -2410,30 +2904,37 @@ class ConversationAgentService:
 
         if (state.people_count or 0) > 1 and len(result) >= 2:
             vegetable_target = max(1, round(len(result) * .4))
+            # 调整荤素比时，保留已经选好的主食、汤和明确要求的菜。
+            sole_staples = [r.recipe_id for r in result if is_primary_staple(r)]
+            keep_slots = semantic_protected | (set(sole_staples) if len(sole_staples) == 1 else set())
             while sum(
                 not self._animal_ingredient_evidence(recipe)
                 and "VEGETABLE" in self.qualitative_nutrition.categories(recipe)
                 for recipe in result
             ) < vegetable_target:
                 vegetable = next((recipe for recipe in allowed if recipe not in result
-                                  and not self._animal_ingredient_evidence(recipe)
-                                  and "VEGETABLE" in self.qualitative_nutrition.categories(recipe)), None)
+                                   and self.book.of(recipe).course in {"VEG_SIDE", "COLD"}
+                                   and not is_primary_staple(recipe)
+                                   and not self._animal_ingredient_evidence(recipe)
+                                   and "VEGETABLE" in self.qualitative_nutrition.categories(recipe)), None)
                 replace_indexes = [index for index, recipe in enumerate(result)
                                    if self._animal_ingredient_evidence(recipe)
-                                   and recipe.recipe_id not in semantic_protected]
+                                    and recipe.recipe_id not in keep_slots and self.book.of(recipe).course != "SOUP"]
                 if vegetable is None or not replace_indexes:
                     break
                 result[replace_indexes[-1]] = vegetable
             if not any(self._animal_ingredient_evidence(recipe) for recipe in result):
                 meat = next((recipe for recipe in allowed if recipe not in result
+                              and self.book.of(recipe).course == "MEAT_MAIN"
                              and self._animal_ingredient_evidence(recipe)), None)
                 replace_indexes = [index for index, recipe in enumerate(result)
-                                   if recipe.recipe_id not in semantic_protected]
+                                    if recipe.recipe_id not in keep_slots and self.book.of(recipe).course != "SOUP"]
                 if meat is not None and replace_indexes:
                     result[replace_indexes[-1]] = meat
             meat_target = max(1, round(len(result) * .45))
             while sum(bool(self._animal_ingredient_evidence(recipe)) for recipe in result) < meat_target:
                 meat = next((recipe for recipe in allowed if recipe not in result
+                              and self.book.of(recipe).course == "MEAT_MAIN"
                              and self._animal_ingredient_evidence(recipe)), None)
                 vegetable_count = sum(
                     not self._animal_ingredient_evidence(recipe)
@@ -2443,7 +2944,7 @@ class ConversationAgentService:
                 replace_indexes = [
                     index for index, recipe in enumerate(result)
                     if not self._animal_ingredient_evidence(recipe)
-                    and recipe.recipe_id not in semantic_protected
+                    and recipe.recipe_id not in keep_slots and self.book.of(recipe).course != "SOUP"
                     and not (
                         "VEGETABLE" in self.qualitative_nutrition.categories(recipe)
                         and vegetable_count <= vegetable_target

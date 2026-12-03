@@ -18,12 +18,12 @@ from app.household_health import create_household_health_router
 from app.household_health.services import HouseholdConversationRecommendationAdapter
 from app.knowledge_graph import KnowledgeGraphUnavailable, Neo4jKnowledgeGraph
 from app.llm import LLMRequiredError, LocalRuleFallbackProvider, load_local_env, provider_from_env
+from app.llm.diet_gateway import DietGateway, GatewayTurnInput
 from app.product.router import create_product_router
 from app.product.services import RecipePresenter
 from app.product.store import ProductStore
 from app.recommendation import (
-    GroupConversationRecommendationAdapter,
-    GroupMealRecommendationService,
+    HouseholdMenuRecommender,
     SingleMealRecommendationService,
 )
 from app.reporting.router import create_reporting_router
@@ -58,16 +58,18 @@ conversation_store = ConversationStore()
 profiles = {str(x["id"]): x for x in load_profiles()}
 product_store = ProductStore()
 product_store.seed_accounts(profiles)
+product_store.seed_user01_pantry()
+product_store.seed_planning_trend()
 # 菜谱导入/审核功能已下线：库里遗留的 "已通过" 外部菜谱不再注入推荐池，
 # 否则运营侧已经没有入口去审核或撤回它们。
 single_service = SingleMealRecommendationService(repository)
-group_service = GroupMealRecommendationService(repository)
+diet_gateway = DietGateway(single_service)
+household_menu = HouseholdMenuRecommender(single_service)
 disabled_recipe_ids = {
     recipe_id for recipe_id, extension in product_store.list_recipe_extensions().items()
     if extension.get("active") is False
 }
 single_service.disabled_recipe_ids.update(disabled_recipe_ids)
-group_service.single.disabled_recipe_ids.update(disabled_recipe_ids)
 recipe_presenter = RecipePresenter(repository, product_store)
 llm_provider = provider_from_env()
 knowledge_graph = Neo4jKnowledgeGraph(repository, profiles=profiles)
@@ -81,19 +83,10 @@ conversation_service = ConversationAgentService(
     repository, single_service, conversation_store, llm_provider,
     require_llm=conversation_llm_required, generate_model_reply=conversation_generate_model_reply,
 )
-group_conversation_store = ConversationStore()
-group_conversation_service = ConversationAgentService(
-    repository,
-    GroupConversationRecommendationAdapter(group_service),
-    group_conversation_store,
-    llm_provider,
-    require_llm=conversation_llm_required,
-    generate_model_reply=conversation_generate_model_reply,
-)
 household_conversation_store = ConversationStore()
 household_conversation_service = ConversationAgentService(
     repository,
-    HouseholdConversationRecommendationAdapter(group_service),
+    HouseholdConversationRecommendationAdapter(household_menu),
     household_conversation_store,
     llm_provider,
     require_llm=conversation_llm_required,
@@ -110,20 +103,11 @@ async def llm_required_error_handler(_request: Request, exc: LLMRequiredError) -
 
 
 class RecommendationRequest(BaseModel):
+    use_account_model: bool = False
     user_id: str
     query: str = Field(min_length=1)
     dish_count: int = Field(default=3, ge=1, le=12)
     profile: dict[str, Any] | None = None
-    client_message_id: str | None = Field(default=None, max_length=128)
-    remove_constraint_id: str | None = Field(default=None, max_length=128)
-
-
-class GroupRecommendationRequest(BaseModel):
-    participant_count: int | None = Field(default=None, ge=1, le=30)
-    query: str = Field(min_length=1)
-    dish_count: int = Field(default=6, ge=1, le=12)
-    # Kept only for compatibility with existing evaluation clients. Profile data is not loaded.
-    user_ids: list[str] = Field(default_factory=list)
     client_message_id: str | None = Field(default=None, max_length=128)
     remove_constraint_id: str | None = Field(default=None, max_length=128)
 
@@ -137,6 +121,8 @@ def health() -> dict[str, Any]:
             "llm_conversation_required": conversation_llm_required,
             "llm_intent_model": getattr(llm_provider, "intent_model", getattr(llm_provider, "model", None)),
             "llm_reply_model": getattr(llm_provider, "reply_model", getattr(llm_provider, "model", None)),
+            "llm_fallback_model": getattr(llm_provider, "fallback_model", None),
+            "llm_platform": getattr(getattr(llm_provider, "endpoint", None), "platform", None),
             "llm_thinking_enabled": getattr(llm_provider, "enable_thinking", None),
             "llm_generate_reply": conversation_generate_model_reply,
             "product_database": "ready",
@@ -144,15 +130,15 @@ def health() -> dict[str, Any]:
             "llm_calls_per_turn": 2 if conversation_generate_model_reply else 1}
 
 
-def _decorate_menu(result: dict[str, Any], profile: dict[str, Any], user_id: str | None,
-                   account_id: str | None = None) -> dict[str, Any]:
-    owner_id = account_id or (f"user-{user_id}" if user_id else None)
-    fridge = product_store.list_fridge(owner_id) if owner_id else []
+def _decorate_menu(result: dict[str, Any], profile: dict[str, Any], account_id: str | None) -> dict[str, Any]:
+    fridge = product_store.list_fridge(account_id) if account_id else []
     key = "current_menu" if "current_menu" in result else "menu"
     menu = []
     for base in result.get(key, []):
         recipe_item = repository.get(str(base.get("recipe_id", "")))
         menu.append(recipe_presenter.present(recipe_item, profile, fridge, base) if recipe_item else base)
+        if result.get("model_source") == "local" and base.get("gateway_reason"):
+            menu[-1]["recommendation_reason"] = base["gateway_reason"]
     result[key] = menu
     if key == "current_menu":
         result["menu"] = menu
@@ -181,118 +167,129 @@ def _optional_account(http_request: Request) -> Any | None:
 
 def _enforce_profile_scope(http_request: Request, requested_profile_id: str) -> Any | None:
     account = _optional_account(http_request)
-    if account is not None and account.role == "USER" and str(account.profile_id) != str(requested_profile_id):
-        raise HTTPException(403, "普通用户只能使用自己的健康档案")
+    if account is not None and (account.role != "USER" or account.profile_id != requested_profile_id):
+        raise HTTPException(403, "健康档案仅限所属用户访问")
     return account
+
+
+def _planning_profile(request: RecommendationRequest, account: Any | None) -> dict[str, Any]:
+    profile = request.profile or profiles.get(request.user_id)
+    if profile is None:
+        raise HTTPException(404, "用户不存在且未提供 profile")
+    if account is not None:
+        return {**profile, **product_store.profile_override(request.user_id)}
+    return profile
 
 
 @app.post("/v1/recommendations/single")
 def recommend(request: RecommendationRequest, http_request: Request) -> dict[str, Any]:
     account = _enforce_profile_scope(http_request, request.user_id)
-    profile = request.profile or profiles.get(request.user_id)
-    if profile is None:
-        raise HTTPException(404, "用户不存在且未提供 profile")
+    profile = _planning_profile(request, account)
     started = time.perf_counter()
     result = single_service.recommend(
         profile, _with_fridge_context(request.query, account), dish_count=request.dish_count
     )
-    _decorate_menu(result, profile, request.user_id, account.id if account else None)
-    product_store.log_recommendation(
-        account.id if account else f"user-{request.user_id}", "单餐", request.query,
-        [str(item["recipe_id"]) for item in result["menu"]],
-        (time.perf_counter() - started) * 1000,
-    )
-    return result
-
-
-@app.post("/v1/recommendations/group")
-def group(payload: GroupRecommendationRequest) -> dict[str, Any]:
-    participant_count = payload.participant_count or len(payload.user_ids)
-    if participant_count < 1:
-        raise HTTPException(400, "请提供有效的用餐人数")
-    legacy_labels = payload.user_ids if payload.participant_count is None else None
-    started = time.perf_counter()
-    result = group_service.recommend_for_count(
-        participant_count,
-        payload.query,
-        payload.dish_count,
-        participant_labels=legacy_labels,
-    )
-    product_store.log_recommendation(
-        None, "多人宴请", payload.query,
-        [str(item["recipe_id"]) for item in result["menu"]],
-        (time.perf_counter() - started) * 1000,
-    )
+    _decorate_menu(result, profile, account.id if account else None)
+    if account:
+        product_store.log_recommendation(
+            account.id, "单餐", request.query, [str(item["recipe_id"]) for item in result["menu"]],
+            (time.perf_counter() - started) * 1000,
+        )
     return result
 
 
 @app.post("/v1/conversations/{conversation_id}/turns")
 def conversation(conversation_id: str, request: RecommendationRequest, http_request: Request) -> dict[str, Any]:
     account = _enforce_profile_scope(http_request, request.user_id)
-    profile = request.profile or profiles.get(request.user_id)
-    if profile is None: raise HTTPException(404, "用户不存在且未提供 profile")
-    lock = sync_conversation_locks.setdefault(f"single:{conversation_id}", threading.Lock())
+    profile = _planning_profile(request, account)
+    # Competition fixtures and each signed-in family have independent conversation histories.
+    scoped_id = json.dumps(["account" if account else "fixture", account.id if account else request.user_id,
+                            conversation_id], ensure_ascii=False)
+    lock = sync_conversation_locks.setdefault(scoped_id, threading.Lock())
     # 只有调用方真的传了 dish_count 才按它来；没传就交给"按人数定菜数"的规则。
     explicit_count = request.dish_count if "dish_count" in request.model_fields_set else None
     with lock:
-        if chain_engine_enabled():
+        if request.use_account_model and account is None:
+            raise HTTPException(401, "请先登录再使用账号的模型设置。")
+        recent_counts: dict[str, int] = {}
+        if account is not None:
+            existing_state = conversation_store.get(scoped_id)
+            session_ids = set(existing_state.current_menu) | {
+                rid for snap in existing_state.menu_history for rid in snap
+            }
+            recent_counts = product_store.recent_recommended_recipe_counts(
+                account.id, exclude_recipe_ids=session_ids,
+            )
+        if request.use_account_model and diet_gateway.use_local(scoped_id, product_store, account):
+            if account.profile_id not in profiles:
+                raise HTTPException(422, "此账号尚未关联膳食网关支持的健康档案。")
+            profile = {**profiles[account.profile_id], **product_store.profile_override(account.profile_id)}
+            if recent_counts:
+                profile["_recent_recipe_counts"] = recent_counts
+            result = diet_gateway.turn(scoped_id, conversation_service, profile, account.profile_id,
+                                       _with_fridge_context(request.query, account), explicit_count,
+                                       request.client_message_id)
+        elif chain_engine_enabled():
+            if recent_counts:
+                profile = {**profile, "_recent_recipe_counts": recent_counts}
             result = _get_diet_chain().turn(
-                conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
+                scoped_id, profile, _with_fridge_context(request.query, account), explicit_count,
                 client_message_id=request.client_message_id,
                 remove_constraint_id=request.remove_constraint_id,
             )
         else:
             result = conversation_service.turn(
-                conversation_id, profile, _with_fridge_context(request.query, account), explicit_count,
+                scoped_id, profile, _with_fridge_context(request.query, account), explicit_count,
                 client_message_id=request.client_message_id,
                 remove_constraint_id=request.remove_constraint_id,
+                recent_recipe_counts=recent_counts or None,
             )
-    _decorate_menu(result, profile, request.user_id, account.id if account else None)
-    product_store.log_conversation(
-        conversation_id, account.id if account else f"user-{request.user_id}", request.query,
-        str(result.get("assistant_message", "")), str(result.get("intent", {}).get("action", "")),
-    )
-    product_store.log_recommendation(
-        account.id if account else f"user-{request.user_id}", "智能对话", request.query,
-        [str(item["recipe_id"]) for item in result.get("current_menu", [])],
-        float(result.get("performance_ms", {}).get("end_to_end_ms") or 0),
-    )
-    return result
-
-
-@app.post("/v1/group-conversations/{conversation_id}/turns")
-def group_conversation(conversation_id: str, request: GroupRecommendationRequest) -> dict[str, Any]:
-    participant_count = request.participant_count or len(request.user_ids)
-    if participant_count < 1:
-        raise HTTPException(400, "请提供有效的用餐人数")
-    profile = {
-        "id": f"anonymous-group-{participant_count}",
-        "participant_count": participant_count,
-        "_planning_mode": "GROUP_QUERY_ONLY",
-        "过敏食材": [], "特殊人群": [], "健康需求": [], "体检指标": {}, "口味偏好": "",
-    }
-    lock = sync_conversation_locks.setdefault(f"group:{conversation_id}", threading.Lock())
-    with lock:
-        result = group_conversation_service.turn(
-            conversation_id, profile, request.query,
-            request.dish_count if "dish_count" in request.model_fields_set else None,
-            client_message_id=request.client_message_id,
-            remove_constraint_id=request.remove_constraint_id,
+    result["conversation_id"] = conversation_id
+    for key in ("state_before", "state_after"):
+        if isinstance(result.get(key), dict) and "conversation_id" in result[key]:
+            result[key] = {**result[key], "conversation_id": conversation_id}
+    _decorate_menu(result, profile, account.id if account else None)
+    if account:
+        product_store.log_conversation(
+            conversation_id, account.id, request.query, str(result.get("assistant_message", "")),
+            str(result.get("intent", {}).get("action", "")),
         )
-    product_store.log_conversation(
-        conversation_id, None, request.query, str(result.get("assistant_message", "")),
-        str(result.get("intent", {}).get("action", "")),
-    )
-    product_store.log_recommendation(
-        None, "多人宴请对话", request.query,
-        [str(item["recipe_id"]) for item in result.get("current_menu", [])],
-        float(result.get("performance_ms", {}).get("end_to_end_ms") or 0),
-    )
+        product_store.log_recommendation(
+            account.id, "智能对话", request.query,
+            [str(item["recipe_id"]) for item in result.get("current_menu", [])],
+            float(result.get("performance_ms", {}).get("end_to_end_ms") or 0),
+        )
     return result
 
 
 @app.get("/ready")
 def ready() -> dict[str, Any]: return {"ready": bool(repository.recipes), "index": single_service.retriever.dense.vectors.shape[0] == len(repository.recipes)}
+
+
+@app.post("/api/v1/local-model/conversations/{conversation_id}/turns")
+def local_model_turn(conversation_id: str, payload: GatewayTurnInput, http_request: Request) -> dict[str, Any]:
+    account = _optional_account(http_request)
+    if account is None:
+        raise HTTPException(401, "请先登录")
+    if account.role != "USER" or account.profile_id not in profiles:
+        raise HTTPException(403, "此入口仅供已关联个人档案的用户使用")
+    profile = {**profiles[account.profile_id], **product_store.profile_override(account.profile_id)}
+    key = json.dumps(["gateway", account.id, conversation_id])
+    with sync_conversation_locks.setdefault(key, threading.Lock()):
+        existing_state = conversation_store.get(key)
+        session_ids = set(existing_state.current_menu) | {
+            rid for snap in existing_state.menu_history for rid in snap
+        }
+        recent_counts = product_store.recent_recommended_recipe_counts(
+            account.id, exclude_recipe_ids=session_ids,
+        )
+        if recent_counts:
+            profile["_recent_recipe_counts"] = recent_counts
+        result = diet_gateway.turn(key, conversation_service, profile, account.profile_id,
+                                   _with_fridge_context(payload.text or "", account), None,
+                                   payload.client_message_id, payload.constraints)
+    result["conversation_id"] = conversation_id
+    return _decorate_menu(result, profile, account.id)
 
 
 @app.get("/readyz")
@@ -307,36 +304,28 @@ def readyz() -> dict[str, Any]:
 @app.get("/metrics")
 def metrics() -> dict[str, Any]:
     return {"recipes": len(repository.recipes), "users": len(profiles),
-            "conversations": len(conversation_store.states) + len(group_conversation_store.states),
+            "conversations": len(conversation_store.states) + len(household_conversation_store.states),
             "single_conversations": len(conversation_store.states),
-            "group_conversations": len(group_conversation_store.states)}
-
-
-@app.get("/api/v1/admin/conversations/{conversation_id}/trace")
-def conversation_trace(conversation_id: str, request: Request, group: bool = False) -> dict[str, Any]:
-    account = _optional_account(request)
-    if account is None:
-        raise HTTPException(401, "请先登录管理员账号")
-    if account.role != "ADMIN":
-        raise HTTPException(403, "对话追踪仅管理员可查看")
-    service = group_conversation_service if group else conversation_service
-    return {"conversation_id": conversation_id, "items": service.trace_store.list(conversation_id)}
+            "household_conversations": len(household_conversation_store.states)}
 
 
 @app.get("/api/v1/users")
 def users(request: Request) -> list[dict[str, Any]]:
     account = _optional_account(request)
-    if account is not None and account.role == "USER":
-        profile = profiles.get(str(account.profile_id))
-        return [profile] if profile else []
-    return list(profiles.values())
+    if account is None:
+        raise HTTPException(401, "请先登录")
+    if account.role != "USER":
+        raise HTTPException(403, "健康档案仅限所属用户访问")
+    profile = profiles.get(str(account.profile_id))
+    return [{**profile, **product_store.profile_override(account.profile_id)}] if profile else []
 
 
 @app.get("/api/v1/users/{user_id}")
 def user(user_id: str, request: Request) -> dict[str, Any]:
-    _enforce_profile_scope(request, user_id)
+    if _enforce_profile_scope(request, user_id) is None:
+        raise HTTPException(401, "请先登录")
     if user_id not in profiles: raise HTTPException(404, "用户不存在")
-    return profiles[user_id]
+    return {**profiles[user_id], **product_store.profile_override(user_id)}
 
 
 @app.get("/api/v1/recipes")
@@ -488,38 +477,7 @@ def chain_retrieve(q: str, top_k: int = Query(8, ge=1, le=30)) -> dict[str, Any]
 
 @app.get("/api/v1/knowledge-graph/status")
 def knowledge_graph_status() -> dict[str, Any]:
-    return knowledge_graph.status({"recipes": len(repository.recipes), "users": len(profiles)})
-
-
-@app.post("/api/v1/knowledge-graph/sync")
-def knowledge_graph_sync(request: Request) -> dict[str, Any]:
-    account = _optional_account(request)
-    if account is not None and account.role != "ADMIN":
-        raise HTTPException(403, "知识图谱同步仅管理员可执行")
-    try:
-        return knowledge_graph.sync()
-    except KnowledgeGraphUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(503, f"Neo4j 同步失败：{exc}") from exc
-
-
-@app.get("/api/v1/knowledge-graph/profiles")
-def profile_knowledge_graph_view(
-    request: Request,
-    query: str = "",
-    profile_limit: int = Query(default=12, ge=1, le=24),
-    edge_limit: int = Query(default=96, ge=1, le=180),
-) -> dict[str, Any]:
-    account = _optional_account(request)
-    if account is not None and account.role != "ADMIN":
-        raise HTTPException(403, "用户健康图谱仅管理员可查看")
-    try:
-        return knowledge_graph.profile_graph(query, profile_limit, edge_limit)
-    except KnowledgeGraphUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(503, f"Neo4j 用户档案图谱查询失败：{exc}") from exc
+    return knowledge_graph.status({"recipes": len(repository.recipes)})
 
 
 @app.get("/api/v1/knowledge-graph")
@@ -533,11 +491,10 @@ def knowledge_graph_view(
     except KnowledgeGraphUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(503, f"Neo4j 图谱查询失败：{exc}") from exc
+        raise HTTPException(503, "菜谱图谱查询失败，请稍后重试。") from exc
 
 
 app.add_api_route("/api/v1/recommend/single", recommend, methods=["POST"])
-app.add_api_route("/api/v1/recommend/group", group, methods=["POST"])
 
 
 @app.post("/api/v1/chat")
@@ -555,26 +512,11 @@ def build_index() -> dict[str, Any]:
 def index_status() -> dict[str, Any]: return {"ready": single_service.retriever.dense.vectors.shape[0] == len(repository.recipes), "documents": len(repository.recipes)}
 
 
-@app.get("/api/v1/evaluation/latest")
-def evaluation_latest() -> dict[str, Any]:
-    import json
-
-    from app.core import REPORTS
-    path = REPORTS / "latest.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"status": "not_run"}
-
-
-@app.post("/api/v1/evaluation/run")
-def evaluation_run() -> dict[str, Any]:
-    from evaluation.harness.run import main
-    return main()
-
-
 app.include_router(create_product_router(
-    product_store, repository, single_service, profiles, knowledge_graph, group_service,
+    product_store, repository, single_service, profiles,
 ))
 app.include_router(create_household_health_router(
-    product_store, repository, single_service, household_conversation_service, profiles,
+    product_store, repository, single_service, household_conversation_service, profiles, diet_gateway,
 ))
 app.include_router(create_reporting_router(product_store, repository, profiles))
 evaluation_router = create_evaluation_router(repository, profiles, single_service, llm_provider)

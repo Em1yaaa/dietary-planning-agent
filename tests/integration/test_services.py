@@ -1,5 +1,5 @@
 from app.core import RecipeRepository, load_profiles
-from app.recommendation import GroupMealRecommendationService, SingleMealRecommendationService
+from app.recommendation import HouseholdMenuRecommender, SingleMealRecommendationService
 
 
 def test_single_service_real_data():
@@ -14,8 +14,8 @@ def test_single_service_real_data():
     assert all(item["provenance"]["authentic"] for item in result["menu"])
 
 
-def test_group_service_real_users():
-    service = GroupMealRecommendationService(RecipeRepository.load())
+def test_household_menu_for_members():
+    service = HouseholdMenuRecommender(SingleMealRecommendationService(RecipeRepository.load()))
     result = service.recommend(load_profiles()[:2], "六个人，45分钟内，主菜考虑鱼", 4)
     assert len(result["menu"]) == 4
     assert result["optimization"]["solver"] == "OR-Tools CP-SAT"

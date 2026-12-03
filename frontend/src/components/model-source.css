@@ -1,0 +1,11 @@
+.model-trigger { display:inline-flex; align-items:center; gap:7px; min-height:40px; padding:0 12px; border:1px solid var(--line); border-radius:13px; color:var(--jade); background:var(--glass); font:inherit; font-size:13px; font-weight:650; white-space:nowrap; }
+.model-trigger[aria-expanded="true"] { border-color:var(--jade); }
+.model-popover p,.model-options small { color:var(--muted); font-size:12px; line-height:1.5; }
+.model-options { display:grid; gap:6px; }
+.model-options button { display:flex; align-items:center; gap:10px; padding:10px 12px; text-align:left; background:transparent; border:1px solid var(--line); border-radius:12px; color:var(--ink); font:inherit; }
+.model-options button[aria-pressed="true"] { border-color:var(--jade); background:#e7f3ee; color:var(--jade); }
+.model-options span { display:grid; gap:2px; flex:1; }
+.model-options b { font-size:14px; }
+.model-popover > small { display:block; margin-top:8px; }
+.model-popover [role="alert"] { color:var(--danger); }
+@media(max-width:580px){.model-trigger{min-height:38px;padding:0 10px}.model-trigger span{display:none}}

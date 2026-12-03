@@ -11,6 +11,11 @@ from app.conversation.models import (
 from app.conversation.ontology import FoodCategoryOntology
 
 
+CUISINE_CONFLICTS = {"WESTERN_STYLE": {"CHINESE_STYLE", "NO_WESTERN"},
+                    "CHINESE_STYLE": {"WESTERN_STYLE", "NO_CHINESE"},
+                    "NO_WESTERN": {"WESTERN_STYLE"}, "NO_CHINESE": {"CHINESE_STYLE"}}
+
+
 class ConstraintReducer:
     """Apply a TurnFrame as an explicit delta while preserving unrelated constraints."""
 
@@ -42,6 +47,11 @@ class ConstraintReducer:
 
         for constraint in frame.constraints:
             dimension = f"{constraint.target_type.value}:{constraint.target}"
+            if constraint.target_type.value == "STYLE" and constraint.target in CUISINE_CONFLICTS:
+                conflict = CUISINE_CONFLICTS[constraint.target]
+                self._deactivate(state, lambda item, conflict=conflict:
+                                 item.target_type.value == "STYLE" and item.target in conflict, delta)
+                state.style_preferences.difference_update(conflict)
             if constraint.type == ConstraintKind.INCLUDE:
                 self._deactivate(
                     state,
@@ -107,6 +117,11 @@ class ConstraintReducer:
             if latest.type == ConstraintKind.EXACT_COUNT or latest.type == ConstraintKind.MAX_COUNT and current > expected or latest.type == ConstraintKind.MIN_COUNT and current < expected:
                 state.dish_count = expected
         return delta
+
+    def relax_tastes(self, state: ConversationState, tastes: set[str], delta: StateDelta) -> None:
+        self._deactivate(state, lambda record: record.target_type.value == "TASTE"
+                         and record.type == ConstraintKind.INCLUDE and record.target in tastes, delta)
+        state.desired_tastes.difference_update(tastes)
 
     def _deactivate(self, state: ConversationState, predicate, delta: StateDelta) -> None:
         kept: list[dict] = []
@@ -220,6 +235,15 @@ class ConstraintReducer:
                 "LOW_COMPLEXITY": "简单快手",
                 "BLOOD_QI_SUPPORT": "补气血",
                 "WARM_STOMACH": "暖胃",
+                "HOT_SERVING": "趁热吃",
+                "SOFT_TEXTURE": "口感软烂",
+                "SUMMER_FRIENDLY": "夏日清爽",
+                "PRESENTABLE": "用餐有仪式感",
+                "HOSTING": "适合待客",
+                "WESTERN_STYLE": "西式风味",
+                "CHINESE_STYLE": "中式风味",
+                "NO_WESTERN": "避开西式",
+                "NO_CHINESE": "避开中式",
                 "FAT_LOSS": "控制体重",
                 "BALANCED": "营养均衡",
             }

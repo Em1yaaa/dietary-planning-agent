@@ -8,7 +8,7 @@ client = TestClient(app)
 def test_health_ready_and_catalog():
     assert client.get("/health").status_code == 200
     assert client.get("/ready").json()["ready"] is True
-    assert client.get("/api/v1/users").status_code == 200
+    assert client.get("/api/v1/users").status_code == 401
     assert client.get("/api/v1/recipes?limit=2").json()["total"] == 2000
 
 

@@ -19,10 +19,7 @@ class ReferenceResolution:
 class ReferenceResolver:
     """Resolve menu-grounded references without allowing the LLM to invent a dish."""
 
-    _ordinals: ClassVar[dict[str, int]] = {
-        "第一道": 0, "第一个": 0, "第二道": 1,
-        "第二个": 1, "最后一道": -1, "最后一个": -1,
-    }
+    _numbers: ClassVar[tuple[str, ...]] = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二")
 
     def __init__(self, ontology: FoodCategoryOntology) -> None:
         self.ontology = ontology
@@ -36,16 +33,30 @@ class ReferenceResolver:
         if result.recipe_ids:
             return result
 
-        for token, index in self._ordinals.items():
-            if token in message and menu:
-                recipe = menu[index]
+        ordinal = re.search(r"第([一二三四五六七八九十\d]+)[道个]|最后一[道个]", message)
+        if ordinal:
+            number = ordinal.group(1)
+            position = 0
+            if number is None:
+                position = len(menu)
+            elif number in self._numbers:
+                position = self._numbers.index(number) + 1
+            elif number.isdecimal() and len(number) <= 2:
+                position = int(number)
+            if 1 <= position <= len(menu):
+                recipe = menu[position - 1]
                 result.recipe_ids.append(recipe.recipe_id)
-                result.references.append(token)
-                return result
+                result.references.append(ordinal.group())
+            else:
+                result.ambiguities.append("该序号超出当前菜单")
+            return result
 
-        if "刚换的" in message and state.last_replaced_recipe:
-            result.recipe_ids.append(state.last_replaced_recipe)
-            result.references.append("刚换的")
+        if "刚换的" in message:
+            if state.last_replaced_recipe and any(recipe.recipe_id == state.last_replaced_recipe for recipe in menu):
+                result.recipe_ids.append(state.last_replaced_recipe)
+                result.references.append("刚换的")
+            else:
+                result.ambiguities.append("当前菜单中没有可定位的刚换入菜品")
             return result
 
         category_mentions = self.ontology.detect_mentions(message)
