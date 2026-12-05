@@ -110,6 +110,8 @@ class RecommendationRequest(BaseModel):
     profile: dict[str, Any] | None = None
     client_message_id: str | None = Field(default=None, max_length=128)
     remove_constraint_id: str | None = Field(default=None, max_length=128)
+    brief: bool = True          # 话术：简洁(默认) / 详细
+    stream: bool = False        # 是否走流式端点
 
 
 @app.get("/health")
@@ -309,6 +311,27 @@ def metrics() -> dict[str, Any]:
             "household_conversations": len(household_conversation_store.states)}
 
 
+@app.post("/api/v1/admin/debug/reset-conversation")
+def debug_reset_conversation(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    """压力测试用：清掉某个用户的对话状态（管理员或本机调用）。"""
+    account = _optional_account(request)
+    target = str(payload.get("user_id") or "")
+    client = request.client.host if request.client else ""
+    allowed = (account is not None and getattr(account, "role", "") == "ADMIN") or client in ("127.0.0.1", "::1")
+    if not allowed:
+        raise HTTPException(403, "仅管理员或本机可调用")
+    cleared = 0
+    for key in list(conversation_store.states.keys()):
+        try:
+            parts = json.loads(key)
+            if str(parts[2]) == target:
+                conversation_store.states.pop(key, None)
+                cleared += 1
+        except Exception:
+            continue
+    return {"cleared": cleared, "user_id": target}
+
+
 @app.get("/api/v1/users")
 def users(request: Request) -> list[dict[str, Any]]:
     account = _optional_account(request)
@@ -497,9 +520,89 @@ def knowledge_graph_view(
 app.add_api_route("/api/v1/recommend/single", recommend, methods=["POST"])
 
 
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
+
+
+@app.post("/v1/conversations/{conversation_id}/turns/stream")
+def conversation_stream(conversation_id: str, payload: RecommendationRequest, request: Request):
+    """前端单聊用的流式入口（与 /v1/conversations/{id}/turns 同参数）。"""
+    return _stream_turn(lambda: conversation(conversation_id, payload, request), payload)
+
+
+@app.post("/api/v1/chat/stream")
+def chat_stream(payload: RecommendationRequest, request: Request):
+    """流式版：菜单一次算完，话术逐 token 推送。"""
+    return _stream_turn(lambda: conversation(payload.user_id, payload, request), payload)
+
+
+def _stream_turn(run_turn, payload: RecommendationRequest):
+    from fastapi.responses import StreamingResponse
+    from app.conversation.service import REPLY_MODE
+
+    REPLY_MODE.mode = "defer"
+    REPLY_MODE.brief = bool(payload.brief)
+    try:
+        result = run_turn()
+    finally:
+        REPLY_MODE.mode = "model"
+
+    if os.getenv("V4_GATE", "1").strip() != "0":
+        try:
+            from app.v4_gate import apply_gate
+            profile = profiles.get(str(payload.user_id)) or (payload.profile or {})
+            if profile:
+                result = apply_gate(profile, payload.query, result, repository)
+        except Exception:
+            pass
+
+    ctx = result.pop("_reply_context", None)
+    notes = (result.get("v4_gate") or {}).get("notes") or []
+    safe_text = str(result.get("assistant_message") or "")
+    menu = result.get("menu") or []
+
+    def stream():
+        yield _sse("meta", {"menu": menu, "notes": notes, "turn_id": result.get("turn_id"),
+                            "v4_gate": result.get("v4_gate")})
+        provider = getattr(conversation_service, "semantic_provider", None)
+        produced = []
+        if ctx and provider is not None and hasattr(provider, "generate_reply_stream"):
+            try:
+                for token in provider.generate_reply_stream(ctx, brief=bool(payload.brief)):
+                    produced.append(token)
+                    yield _sse("delta", {"t": token})
+            except Exception:
+                pass
+        text = "".join(produced).strip()
+        if not text:
+            text = safe_text
+            if text:
+                yield _sse("delta", {"t": text})
+        merged = dict(result)
+        merged["assistant_message"] = text
+        merged.pop("_reply_context", None)
+        yield _sse("done", {"message": text, "response": merged})
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.post("/api/v1/chat")
 def chat(payload: RecommendationRequest, request: Request) -> dict[str, Any]:
-    return conversation(payload.user_id, payload, request)
+    from app.conversation.service import REPLY_MODE
+    REPLY_MODE.brief = bool(payload.brief)     # 非流式路径也要遵守详略
+    result = conversation(payload.user_id, payload, request)
+    # V4 出口终检：过敏/忌口/菜数/汤/总时长在返回前再硬卡一次（V4_GATE=0 可关闭）
+    if os.getenv("V4_GATE", "1").strip() != "0":
+        try:
+            from app.v4_gate import apply_gate
+            profile = profiles.get(str(payload.user_id)) or (payload.profile or {})
+            if profile:
+                result = apply_gate(profile, payload.query, result, repository)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("v4_gate failed; returning raw response", exc_info=True)
+    return result
 
 
 @app.post("/api/v1/index/build")
@@ -521,3 +624,27 @@ app.include_router(create_household_health_router(
 app.include_router(create_reporting_router(product_store, repository, profiles))
 evaluation_router = create_evaluation_router(repository, profiles, single_service, llm_provider)
 app.include_router(evaluation_router)
+
+
+# ===== V3 部署适配：托管前端构建产物（SPA）=====
+from pathlib import Path as _Path
+from fastapi.staticfiles import StaticFiles as _StaticFiles
+from fastapi.responses import FileResponse as _FileResponse
+
+_FRONTEND_BUILD = _Path(__file__).resolve().parent.parent / "frontend" / "build"
+if _FRONTEND_BUILD.is_dir():
+    if (_FRONTEND_BUILD / "assets").is_dir():
+        app.mount("/assets", _StaticFiles(directory=str(_FRONTEND_BUILD / "assets")), name="assets")
+
+    def _is_reserved(path: str) -> bool:
+        return path.startswith(("api/", "v1/", "docs", "openapi.json", "redoc", "health", "readyz"))
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def _spa_fallback(full_path: str):
+        target = _FRONTEND_BUILD / full_path
+        if full_path and target.is_file():
+            return _FileResponse(str(target))
+        if _is_reserved(full_path):
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404)
+        return _FileResponse(str(_FRONTEND_BUILD / "index.html"))

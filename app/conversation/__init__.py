@@ -87,6 +87,7 @@ class ConversationState:
     time_limit: int | None = None
     max_dish_time_minutes: int | None = None
     max_total_time_minutes: int | None = None
+    no_soup: bool = False
     time_tolerance_minutes: int = 0
     sweetness_level: str | None = None
     available_ingredients: list[str] = field(default_factory=list)

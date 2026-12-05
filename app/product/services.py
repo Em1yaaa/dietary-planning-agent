@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 
 import base64
 import csv
@@ -110,7 +111,9 @@ class RecipeImageService:
             return {"url": extension["image_url"], "source": extension.get("image_source") or "已审核外部图片"}
         asset = self.catalog().get(recipe.recipe_id)
         if asset and asset["name"] == recipe.name:
-            prefix = "/assets/images/recipes/"
+            prefix = os.getenv("RECIPE_IMAGE_PREFIX", "/assets/images/recipes/")
+            if not prefix.endswith("/"):
+                prefix += "/"
             return {
                 "url": prefix + asset["file"],
                 "thumbnail_url": prefix + asset.get("thumb", asset["file"]),

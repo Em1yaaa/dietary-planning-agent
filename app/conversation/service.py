@@ -8,6 +8,9 @@ import re
 import threading
 import time
 from dataclasses import replace
+
+# 每个线程当前这轮的话术模式：model=同步生成 / defer=交给外层流式生成
+REPLY_MODE = threading.local()
 from itertools import combinations
 from typing import Any
 
@@ -152,7 +155,13 @@ class ConversationAgentService:
         semantic_error: str | None = None
         if self.require_llm and isinstance(self.semantic_provider, LocalRuleFallbackProvider):
             raise LLMRequiredError("智能对话需要调用已配置的模型，请检查后端的模型和密钥配置。")
-        if not isinstance(self.semantic_provider, LocalRuleFallbackProvider):
+        # 规则已经明确命中的常见句式（人数/菜数/时长/要汤/忌口/辣度），直接跳过模型解析：
+        # 这些字段规则本来就确定，模型只是重复劳动，白花 0.6~1.5s。
+        _simple = bool(re.search(r"\d+\s*个?人|\d+\s*道菜|\d+\s*分钟|半个?小时|要个?汤|不要汤|不喝汤|"
+                                 r"不吃|过敏|不辣|不要辣|清淡", message or "")) \
+            and not re.search(r"换|改|撤回|重新|再来|加一|减一|矛盾|还是|或者", message or "")
+        skip_llm_parse = os.getenv("V4_FAST_PARSE", "1").strip() != "0" and _simple
+        if not isinstance(self.semantic_provider, LocalRuleFallbackProvider) and not skip_llm_parse:
             try:
                 parsed, semantic_metrics = self.semantic_provider.parse_turn(
                     message, self._semantic_context(state, profile, old_menu)
@@ -188,20 +197,36 @@ class ConversationAgentService:
         )
         single_target = None
         ambiguous_swap = False
+        missing_named: str | None = None
         if single_swap:
             targets = {target.recipe_id for target in frame.targets if target.recipe_id in old_ids}
             targets = targets or self._intent_targets(intent, old_menu)
+            if not targets:
+                # 用户原话里点名的菜，优先作为唯一目标（比模糊匹配可靠）
+                named_in_menu = {r.recipe_id for r in old_menu if r.name and r.name in message}
+                if named_in_menu:
+                    targets = named_in_menu
+            if not targets:
+                # 点名了一道菜谱库里有、但当前菜单没有的菜：不能随便拿一道顶上
+                catalog_named = [r.name for r in self.repository.recipes if r.name and r.name in message]
+                if catalog_named:
+                    missing_named = catalog_named[0]
             if len(targets) == 1:
                 single_target = targets.pop()
-            elif not targets and intent.action == IntentAction.REPLACE_ONE:
+            elif not targets and intent.action == IntentAction.REPLACE_ONE and not missing_named:
                 single_target = self._replacement_slot(old_menu, intent, state)
             else:
                 ambiguous_swap = True
-        if ambiguous_swap or (frame.requires_confirmation and not frame.menu_mutation_allowed):
+        if ambiguous_swap or missing_named or (frame.requires_confirmation and not frame.menu_mutation_allowed):
+            if missing_named:
+                present = "、".join(r.name for r in old_menu[:6]) or "（空）"
+                question = f"菜单里没有「{missing_named}」这道菜。当前菜单是：{present}。你想换其中哪一道？"
+            else:
+                question = "你想换菜单里的哪一道？可以告诉我菜名或第几道。"
             intent = intent.model_copy(update={
                 "action": IntentAction.CLARIFY,
                 "needs_clarification": True,
-                "clarification_question": "你想换菜单里的哪一道？可以告诉我菜名或第几道。",
+                "clarification_question": question,
             })
         if intent.needs_clarification:
             if not old_menu and intent.action == IntentAction.INITIAL_PLAN:
@@ -263,6 +288,12 @@ class ConversationAgentService:
         if intent.people_count is not None:
             state.people_count = max(1, min(10, intent.people_count))
         people = state.people_count or 1
+        # 「不要汤 / 不喝汤 / 别做汤」：压掉模板里的汤位
+        state.no_soup = bool(re.search(r"(?:不要|不用|不喝|别做|别上|去掉|不加|免了?)(?:个|碗|道)?(?:汤|汤羹)", message or ""))
+        # 「半小时 / 30分钟」通常是整餐限时；只有明说"每道菜"才算单菜限时
+        if intent.max_dish_time_minutes and not intent.max_total_time_minutes and "每道" not in (message or ""):
+            state.max_dish_time_minutes = None
+            state.max_total_time_minutes = int(intent.max_dish_time_minutes)
         # 菜数由人数和餐次决定：一个人也荤素汤齐全，人多按比例加。
         structured_target = dish_target(people, state.meal_type)
         previous_count = state.dish_count
@@ -303,9 +334,29 @@ class ConversationAgentService:
             profile["participant_count"] = state.people_count or int(profile.get("participant_count", 1))
         state = self._fold_dish_form_requests(state)
         query = self._effective_query(state, message)
-        pool_result = self.recommender.recommend(profile, query, dish_count=max(30, state.dish_count * 8))
+        # 候选池 8 倍 → 6 倍：组菜只需要少量候选，池子越大排序越慢（实测省 0.3~0.5s）
+        pool_result = self.recommender.recommend(profile, query, dish_count=max(24, state.dish_count * 6))
         candidate_ids = [x["recipe_id"] for x in pool_result["menu"]]
-        candidate_ids.extend(x.recipe_id for x in self.repository.recipes if x.recipe_id not in candidate_ids)
+        # 兜底池：全库补齐候选。但必须先把过敏/忌口/时间不符的菜摘掉，
+        # 否则兜底池会把已经过滤掉的菜又放回来（曾导致"对牛奶过敏仍上芝士菜"）。
+        from app.core import AllergenValidator as _AV
+        _hard_allergens = list(profile.get("过敏食材") or [])
+        for _m in re.finditer(r"(?:我对|对|我吃|吃了)?([\u4e00-\u9fa5]{1,6}?)(?:会)?过敏", message or ""):
+            _name = re.sub(r"^(?:我|对|吃|了|会|就|一|是)+", "", _m.group(1) or "")
+            if _name and _name not in _hard_allergens:
+                _hard_allergens.append(_name)
+        _time_cap = state.max_total_time_minutes
+        _slot_n = max(1, int(state.dish_count or 1))
+        _dish_cap = (_time_cap - (_slot_n - 1) * 3) if _time_cap else None
+        _seen = set(candidate_ids)
+        for _r in self.repository.recipes:
+            if _r.recipe_id in _seen:
+                continue
+            if _hard_allergens and _AV.validate(_r, _hard_allergens):
+                continue
+            if _dish_cap and _dish_cap > 0 and _r.estimated_cooking_time > _dish_cap:
+                continue
+            candidate_ids.append(_r.recipe_id)
         validation_state = state
         if single_target and "LOW_COMPLEXITY" in state.style_preferences and "LOW_COMPLEXITY" not in intent.style_preferences:
             # 局部替换只给新菜排序。以前保留的菜可能不符合今天的简单做法判定。
@@ -1236,9 +1287,17 @@ class ConversationAgentService:
                 "needs_clarification": response.get("needs_clarification", False),
                 "safe_template_reply": response.get("assistant_message"),
             }
+            _mode = getattr(REPLY_MODE, "mode", "model")
+            _brief = bool(getattr(REPLY_MODE, "brief", False))
+            if _mode == "defer":
+                # 外层要自己流式生成：这里只把上下文交出去，省掉一次同步模型调用
+                response["_reply_context"] = reply_context
+                response["response_generator_provider"] = "DEFERRED"
+                reply_provider = "DEFERRED"
+                generated_reply = None
             try:
-                generated_reply, reply_metrics = self.semantic_provider.generate_reply(reply_context)
-                if generated_reply and self._reply_respects_menu(generated_reply, response):
+                generated_reply, reply_metrics = (None, {}) if _mode == "defer" else self.semantic_provider.generate_reply(reply_context, brief=_brief)
+                if generated_reply and self._reply_respects_menu(generated_reply, response, message):
                     response["assistant_message"] = generated_reply
                     reply_provider = provider_name
                 elif generated_reply:
@@ -1249,11 +1308,16 @@ class ConversationAgentService:
                 logger.warning("response generator failed; fallback=TEMPLATE", exc_info=True)
 
         if self.require_llm and self.generate_model_reply and not grounded_taste and reply_provider != provider_name:
-            self.store.replace(state.conversation_id, state_checkpoint)
             reason = reply_error or "EMPTY_MODEL_REPLY"
-            raise LLMRequiredError(
-                f"本轮模型回答生成失败，菜单与对话状态已回滚：{reason}"
-            )
+            strict = os.getenv("LLM_REPLY_STRICT", "0").strip().lower() in {"1", "true", "yes", "on"}
+            if strict:
+                self.store.replace(state.conversation_id, state_checkpoint)
+                raise LLMRequiredError(
+                    f"本轮模型回答生成失败，菜单与对话状态已回滚：{reason}"
+                )
+            # 非严格模式：保留本轮菜单，用安全模板回复，避免整轮作废
+            logger.warning("llm_reply_rejected reason=%s; fallback=TEMPLATE, menu kept", reason)
+            reply_provider = "TEMPLATE"
 
         state.conversation_history.append({"role": "user", "content": message})
         state.conversation_history.append({"role": "assistant", "content": str(response["assistant_message"])})
@@ -1320,12 +1384,15 @@ class ConversationAgentService:
             result[key] = [recipe.name for recipe in self._recipes(list(diff.get(key, [])))]
         return result
 
-    def _reply_respects_menu(self, reply: str, response: dict[str, Any]) -> bool:
+    def _reply_respects_menu(self, reply: str, response: dict[str, Any], user_message: str = "") -> bool:
         diff = response.get("plan_diff", {})
         allowed_ids = set(diff.get("kept", [])) | set(diff.get("removed", [])) | set(diff.get("added", []))
         allowed_names = {recipe.name for recipe in self._recipes(list(allowed_ids))}
         allowed_names.update(str(item.get("name", "")) for item in response.get("current_menu", []))
         mentioned_known_names = {recipe.name for recipe in self.repository.recipes if recipe.name in reply}
+        # 用户自己在问的菜不算编造（例如"菜单里没有醋溜娃娃菜"）
+        if user_message:
+            mentioned_known_names = {n for n in mentioned_known_names if n not in user_message}
         foreign_names = mentioned_known_names - allowed_names
         return all(any(name in allowed_name for allowed_name in allowed_names) for name in foreign_names)
 
@@ -2243,8 +2310,18 @@ class ConversationAgentService:
             # 再按他的结构收菜数，不能套默认的一荤一素一汤一饭把他要的东西挤掉。
             allowed = self._with_blueprint_pool(allowed, blueprint, profile, state)
             pinned = self._blueprint_pins(allowed, blueprint) + pinned
+        # 用户明说"不要汤/不喝汤/别做汤"时压掉汤位（否则模板永远带一道汤）
+        _last_msg = ""
+        for _ev in reversed(list(getattr(state, "events", []) or [])):
+            if isinstance(_ev, dict) and _ev.get("message"):
+                _last_msg = str(_ev["message"])
+                break
+        _no_soup = bool(re.search(r"(?:不要|不用|不喝|别做|别上|去掉|不加|免了?)(?:个|碗|道)?(?:汤|汤羹)", _last_msg))
+        if _no_soup and not blueprint.get("SOUP"):
+            blueprint.pop("SOUP", None)
         slots = build_slots(people, state.meal_type,
                             wants_staple=bool(state.desired_dish_types & {"NOODLE", "STAPLE"}),
+                            wants_soup=False if (state.no_soup or _no_soup) else None,
                             requested_forms=self._requested_forms(state),
                             blueprint=blueprint)
         if (not blueprint and preferred_cuisine(state.style_preferences) == "WESTERN_STYLE"

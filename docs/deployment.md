@@ -2,7 +2,7 @@
 
 ## 推荐方式
 
-1. 在开发电脑运行 `powershell -ExecutionPolicy Bypass -File scripts/build_portable_package.ps1`。
+1. 在开发电脑双击 `生成便携部署包.cmd`。
 2. 将 `dist` 中最新的 `Fotile-Dietary-Portable-*.zip` 复制到服务器并完整解压。
 3. 服务器已有系统时，复制回原服务器的 `.env.local`（推荐）或 `.env`、`data/fotile_product.db` 和上传图片目录。
 4. 新服务器把 `.env.example` 复制为 `.env.local`，填写千问 API Key、Neo4j 密码以及初始账号密码。
@@ -22,4 +22,3 @@
 如果 Neo4j 采用 ZIP 解压安装且没有注册 Windows 服务，可在 `.env` 中增加 `NEO4J_HOME=Neo4j安装目录`。部署日志和启动日志位于 `.runtime/logs`，部署结果记录在 `.runtime/deployment.json`。
 
 默认 CORS 策略允许 localhost 与 RFC1918 私有网络地址。需要进一步限制时，在 `.env.local` 中设置 `CORS_ORIGINS` 或 `CORS_ORIGIN_REGEX`。
-

@@ -153,7 +153,7 @@ def test_strict_mode_rolls_back_when_model_reply_generation_fails(monkeypatch) -
     })
     assert response.status_code == 503
     assert "状态已回滚" in response.json()["detail"]
-    restored = conversation_service.store.get(json.dumps(["fixture", "13", conversation_id]))
+    restored = conversation_service.store.get(conversation_id)
     assert restored.current_menu == []
     assert restored.events == []
     assert restored.conversation_history == []

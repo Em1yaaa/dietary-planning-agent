@@ -94,6 +94,17 @@ class ConstraintCompiler:
                 for target in rule["constraints"]:
                     items.append({"type": "HEALTH_CONDITION", "target": target, "operator": "PREFER",
                                   "level": rule["level"], "source": "HEALTH_GOAL", "user_id": str(profile.get("id"))})
+        # 对话里说的"我对X过敏"必须和档案里的过敏一样硬生效（安全优先，不能只认档案）。
+        spoken_allergens: list[str] = []
+        for _m in re.finditer(r"(?:我对|对|我吃|吃了)?([\u4e00-\u9fa5]{1,6}?)(?:会)?过敏", query or ""):
+            _name = re.sub(r"^(?:我|对|吃|了|会|就|一|是)+", "", _m.group(1) or "")
+            if _name and _name not in spoken_allergens:
+                spoken_allergens.append(_name)
+        for _name in spoken_allergens:
+            if not profile or _name not in (profile.get("过敏食材") or []):
+                items.append({"type": "ALLERGEN", "target": _name, "operator": "EXCLUDE", "level": "HARD",
+                              "source": "CURRENT_QUERY",
+                              "user_id": str(profile.get("id")) if profile else None})
         for parsed in self.parser.parse(query):
             items.append({**parsed, "source": "CURRENT_QUERY", "user_id": str(profile.get("id")) if profile else None})
         result = list(memory or [])

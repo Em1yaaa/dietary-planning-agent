@@ -103,6 +103,8 @@ def test_conversation_menu_never_returns_duplicate_names_or_device_programs():
 
 def test_group_multi_select_chat_memory_and_recipe_last_page():
     client = TestClient(app)
+    group = client.post("/api/v1/recommend/group", json={"user_ids": ["1", "2", "3"], "query": "家常宴请", "dish_count": 4})
+    assert group.status_code == 200 and group.json()["participants"] == ["1", "2", "3"]
     first = client.post("/v1/conversations/regression-multi/turns", json={"user_id": "13", "query": "帮我安排一顿晚饭。", "dish_count": 3}).json()
     second = client.post("/v1/conversations/regression-multi/turns", json={"user_id": "13", "query": "家常一点。", "dish_count": 3}).json()
     assert len(second["state_after"]["events"]) == 2
@@ -111,10 +113,18 @@ def test_group_multi_select_chat_memory_and_recipe_last_page():
     assert last["total"] == 2000 and len(last["items"]) == 20
 
 
-def test_retired_party_planning_routes_are_absent():
+def test_group_query_only_mode_needs_count_not_profiles():
     client = TestClient(app)
-    for path in ["/api/v1/recommend/group", "/v1/recommendations/group", "/v1/group-conversations/old/turns"]:
-        assert client.post(path, json={}).status_code == 404
+    response = client.post(
+        "/api/v1/recommend/group",
+        json={"participant_count": 6, "query": "六人家常宴请，45分钟内，不吃辣，主菜想吃鱼", "dish_count": 6},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["participant_count"] == 6
+    assert result["planning_mode"] == "QUERY_ONLY"
+    assert result["participants"] == [f"guest-{index}" for index in range(1, 7)]
+    assert len(result["menu"]) == 6
 
 
 def test_chat_constraint_append_local_replace_reject_remove_and_rollback():

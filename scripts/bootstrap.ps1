@@ -82,16 +82,14 @@ function Get-DependencyFingerprint {
     return ($parts -join "-")
 }
 
-function Get-FrontendSourceFiles {
+function Get-FrontendFingerprint {
     $sourceFiles = @(
-        (Join-Path $projectRoot "app\product\recipe_images.json"),
         (Join-Path $frontendDirectory "package.json"),
         (Join-Path $frontendDirectory "pnpm-lock.yaml"),
         (Join-Path $frontendDirectory "tsconfig.json"),
         (Join-Path $frontendDirectory "vite.config.ts"),
         (Join-Path $frontendDirectory "index.html"),
-        (Join-Path $frontendDirectory "public\home.html"),
-        (Join-Path $frontendDirectory "public\favicon.svg")
+        (Join-Path $frontendDirectory "public\home.html")
     )
     $sourceDirectory = Join-Path $frontendDirectory "src"
     if (Test-Path -LiteralPath $sourceDirectory) {
@@ -100,7 +98,12 @@ function Get-FrontendSourceFiles {
             Sort-Object FullName |
             Select-Object -ExpandProperty FullName
     }
-    return ($sourceFiles + $landingAssets.FullName) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    $parts = foreach ($sourceFile in $sourceFiles) {
+        if (Test-Path -LiteralPath $sourceFile) {
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFile).Hash
+        }
+    }
+    return ($parts -join "-")
 }
 
 function Get-NodePackageRunner {
@@ -151,7 +154,7 @@ if (-not $ForcePythonInstall) {
     $savedErrorPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $pythonExecutable -c "import dateutil,fastapi,httpx,neo4j,numpy,openai,pandas,pydantic,pymupdf,pypdf,sqlalchemy,uvicorn,yaml; from ortools.sat.python import cp_model; from langchain_classic.retrievers import EnsembleRetriever" 2>$null
+        & $pythonExecutable -c "import dateutil,fastapi,httpx,neo4j,numpy,openai,pandas,pydantic,pymupdf,pypdf,sqlalchemy,uvicorn,yaml; from ortools.sat.python import cp_model" 2>$null
         $importsReady = $LASTEXITCODE -eq 0
     } finally {
         $ErrorActionPreference = $savedErrorPreference
@@ -168,7 +171,7 @@ if ($ForcePythonInstall -or -not $importsReady -or $fingerprint -ne $savedFinger
     }
     & $pythonExecutable -m pip install --disable-pip-version-check -r $requirementsFile
     if ($LASTEXITCODE -ne 0) { throw "Backend requirements installation failed." }
-    & $pythonExecutable -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e $projectRoot
+    & $pythonExecutable -m pip install --disable-pip-version-check --no-deps -e $projectRoot
     if ($LASTEXITCODE -ne 0) { throw "Project editable installation failed." }
     Set-Content -LiteralPath $dependencyState -Value $fingerprint -Encoding UTF8
 } else {
@@ -176,22 +179,28 @@ if ($ForcePythonInstall -or -not $importsReady -or $fingerprint -ne $savedFinger
 }
 Set-Content -LiteralPath $venvLocationMarker -Value "$env:COMPUTERNAME|$([IO.Path]::GetFullPath($venvDirectory))" -Encoding UTF8
 
-$landingAssets = @(Get-ChildItem -LiteralPath (Join-Path $frontendDirectory "public\assets\shanbao") -File | Sort-Object Name)
-$missingLandingAssets = @($landingAssets | Where-Object {
-    -not (Test-Path -LiteralPath (Join-Path $frontendBuild ("assets\shanbao\" + $_.Name)))
-})
 $frontendReady =
     (Test-Path -LiteralPath (Join-Path $frontendBuild "index.html")) -and
     (Test-Path -LiteralPath (Join-Path $frontendBuild "home.html")) -and
-    ($missingLandingAssets.Count -eq 0) -and
     ((Get-ChildItem -LiteralPath (Join-Path $frontendBuild "assets") -File -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0)
-$trackedFrontendFiles = @(Get-FrontendSourceFiles)
-$frontendFingerprint = ($trackedFrontendFiles | ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash }) -join "-"
+$frontendFingerprint = Get-FrontendFingerprint
 $savedFrontendFingerprint = if (Test-Path -LiteralPath $frontendState) {
     (Get-Content -Raw -LiteralPath $frontendState).Trim()
 } else { "" }
 if (-not $savedFrontendFingerprint -and $frontendReady) {
+    $trackedFrontendFiles = @(
+        (Join-Path $frontendDirectory "package.json"),
+        (Join-Path $frontendDirectory "pnpm-lock.yaml"),
+        (Join-Path $frontendDirectory "tsconfig.json"),
+        (Join-Path $frontendDirectory "vite.config.ts"),
+        (Join-Path $frontendDirectory "index.html"),
+        (Join-Path $frontendDirectory "public\home.html")
+    )
+    $trackedFrontendFiles += Get-ChildItem -LiteralPath (Join-Path $frontendDirectory "src") -Recurse -File |
+        Where-Object { $_.Extension -in @(".ts", ".tsx", ".css", ".json") } |
+        Select-Object -ExpandProperty FullName
     $latestSourceWrite = $trackedFrontendFiles |
+        Where-Object { Test-Path -LiteralPath $_ } |
         ForEach-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } |
         Sort-Object -Descending |
         Select-Object -First 1

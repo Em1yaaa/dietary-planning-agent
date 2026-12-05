@@ -146,6 +146,10 @@ class CookingTimeEstimator:
                 untimed_device |= not bool(cls._duration.search(instructions))
             for clause in re.split(r"[；;。]", text):
                 clause = re.split(r"保质期|冷藏保存|冷冻保存|可保存", clause, maxsplit=1)[0]
+                # 被动等待（浸泡/泡发/腌制/发酵/冷藏/风干/静置/过夜）不计入烹饪时长：
+                # 这类时间不占用灶台，用户可以先泡着再回来做，算进"预计用时"会误导排菜。
+                if re.search(r"浸泡|泡发|腌制|发酵|冷藏|冷冻|风干|静置|过夜|提前一晚|提前一天", clause):
+                    continue
                 duration = 0.0
                 for match in cls._duration.finditer(clause):
                     number = match[2] or match[1]
@@ -218,11 +222,7 @@ class RecipeDataAdapter:
         groups = TagClassifier.classify(row.get("label", ""))
         methods = list(dict.fromkeys(x["method"] for x in steps if x["method"]))
         minutes, confidence = CookingTimeEstimator.estimate(steps, methods)
-        # 有的菜谱只在食材栏标注浸泡要求，取下界避免与步骤中的同一段等待重复累加。
-        for prep_note in re.findall(r"(?:浸泡|泡发|腌制)[^；;（）()，,]{0,14}", row["食材清单"]):
-            wait, _ = CookingTimeEstimator.estimate([{"text": prep_note}], [])
-            if CookingTimeEstimator._duration.search(prep_note):
-                minutes = max(minutes, wait)
+        # 食材栏里的浸泡/泡发/腌制属于被动等待，不参与"预计用时"（否则 3 小时泡米会被当成 3 小时烹饪）。
         return Recipe(recipe_id, row["名称"].strip(), row["食材清单"], parsed_ingredients,
                       row.get("烹饪步骤") or None, steps, row.get("label") or None, groups,
                       minutes, confidence, methods, groups["TASTE"], groups["MEAL"],
@@ -285,15 +285,33 @@ class RecipeRepository:
 
 class AllergenOntology:
     descendants: ClassVar[dict[str, set[str]]] = {
-        "海鲜": {"虾", "虾仁", "虾皮", "螃蟹", "蟹", "蟹肉", "贝类", "鱼", "花甲", "蛤蜊",
-                  "蛤", "生蚝", "牡蛎", "扇贝", "鱿鱼", "章鱼", "墨鱼", "海参", "鲍鱼"},
+        "海鲜": {"虾", "虾仁", "虾皮", "虾米", "基围虾", "河虾", "螃蟹", "蟹", "蟹肉", "蟹棒",
+                  "贝类", "贝", "鱼", "鲈鱼", "桂鱼", "鳕鱼", "带鱼", "黄花鱼", "三文鱼", "金枪鱼",
+                  "花甲", "蛤蜊", "蛤", "蛏子", "蛏", "生蚝", "牡蛎", "扇贝", "青口", "青口贝",
+                  "贻贝", "淡菜", "海螺", "田螺", "蚬", "鲍鱼", "海参", "鱿鱼", "章鱼", "墨鱼",
+                  "花胶", "海米", "瑶柱", "干贝", "海带", "紫菜", "裙带菜",
+                  "龙虾", "龙虾尾", "波士顿龙虾", "小龙虾", "皮皮虾", "海虾", "白虾", "甜虾",
+                  "虾滑", "虾饺", "虾球", "蟹黄", "蟹柳", "蟹粉", "鱼丸", "鱼豆腐", "鱼片",
+                  "鱼排", "鱼柳", "鱼籽", "鱼子", "鳗鱼", "鲳鱼", "海鲈", "龙利鱼", "巴沙鱼",
+                  "螺片", "海蜇", "海苔", "蚝油",
+                  "小青龙", "澳龙", "波龙", "青龙", "龙虾仔", "龙虾肉", "虾尾",
+                  "河鳗", "鳗鲡", "白鳝", "黄鳝", "鳝鱼", "泥鳅", "甲鱼", "田鸡", "牛蛙",
+                  "鲅鱼", "鲭鱼", "沙丁鱼", "凤尾鱼", "多宝鱼", "石斑", "海鲈鱼", "鲷鱼"},
         "虾": {"虾", "虾仁", "虾皮"}, "螃蟹": {"螃蟹", "蟹", "蟹肉"},
         "花生": {"花生", "花生米", "花生碎", "花生酱"},
-        "坚果": {"核桃", "杏仁", "腰果", "榛子", "开心果", "松子"},
-        "牛奶": {"牛奶", "纯牛奶", "奶粉", "奶油", "炼乳", "芝士", "奶酪"},
+        "坚果": {"核桃", "杏仁", "腰果", "榛子", "开心果", "松子", "碧根果", "夏威夷果",
+                 "巴旦木", "花生", "花生米", "花生碎", "花生酱"},
+        "牛奶": {"牛奶", "纯牛奶", "奶粉", "奶油", "淡奶油", "鲜奶油", "炼乳", "芝士", "奶酪",
+                  "黄油", "牛油", "酸奶", "奶盖", "马苏里拉", "奶油奶酪", "起司", "奶酪片"},
+        "乳制品": {"牛奶", "纯牛奶", "奶粉", "奶油", "淡奶油", "鲜奶油", "炼乳", "芝士", "奶酪",
+                  "黄油", "牛油", "酸奶", "马苏里拉", "起司"},
+        "大豆": {"黄豆", "大豆", "黑豆", "毛豆", "豆腐", "豆腐皮", "豆腐干", "豆干", "豆皮", "豆泡",
+                 "油豆腐", "腐竹", "豆浆", "豆芽", "黄豆芽", "豆豉", "纳豆", "味噌", "豆奶",
+                 "兰花干", "香干", "千张", "百叶", "豆结", "豆花", "内酯豆腐", "玉子豆腐"},
         "鸡蛋": {"鸡蛋", "鸡蛋液", "全蛋液", "蛋液", "蛋黄", "蛋白"},
         "豆类": {"黄豆", "黑豆", "红豆", "绿豆", "豆制品", "豆腐", "豆浆", "豆干"},
-        "贝类": {"贝", "花甲", "蛤蜊", "蛤", "生蚝", "牡蛎", "扇贝", "鲍鱼"},
+        "贝类": {"贝", "贝类", "花甲", "蛤蜊", "蛤", "蛏子", "蛏", "生蚝", "牡蛎", "扇贝", "鲍鱼",
+                  "青口", "青口贝", "贻贝", "淡菜", "海螺", "田螺", "蚬"},
         "豆制品": {"豆制品", "豆腐", "豆浆", "豆干", "腐竹"}, "芒果": {"芒果"}, "啤酒": {"啤酒"},
         # "肉"是用户档案里最常见的写法，要能覆盖到具体肉类，否则填了也等于没填。
         # 宁可多挡：档案写着"肉"却端上鱼虾，属于安全问题，不是口味问题。
@@ -311,6 +329,7 @@ class AllergenOntology:
     plant_confounders: ClassVar[tuple[str, ...]] = (
         "牛油果", "牛蒡", "牛肝菌", "羊肚菌", "鸡毛菜", "鸡枞菌", "鸡枞", "鸡腿菇", "猴头菇",
         "鱼腥草", "鱼香", "素鸡", "素肉", "素排骨", "蟹味菇", "蚝油", "鲍汁", "鱼露",
+        "米豆腐", "魔芋豆腐", "杏仁豆腐", "豆腐脑", "花生豆腐", "素鲍鱼", "素海参",
         "蒸鱼豉油", "鱼豉油", "鸡精", "鸡粉", "椰浆", "鱼肉松饼",
     )
 
@@ -355,6 +374,14 @@ class ConstraintCompiler:
     def compile(profile: dict[str, Any], query: str) -> list[Constraint]:
         constraints = [Constraint(f"allergen-{i}", "ALLERGEN", value, "EXCLUDE", "HARD", "PROFILE", str(profile.get("id")))
                        for i, value in enumerate(profile.get("过敏食材", []))]
+        # 对话里说的"我对X过敏"必须和档案里的过敏一样生效（安全优先，不能只认档案）。
+        spoken: list[str] = []
+        for m in re.finditer(r"(?:我对|对|我吃|吃了)?([\u4e00-\u9fa5]{1,6}?)(?:会)?过敏", query or ""):
+            name = re.sub(r"^(?:我|对|吃|了|会|就|一|是)+", "", m.group(1) or "")
+            if name and name not in spoken:
+                spoken.append(name)
+        for i, value in enumerate(spoken):
+            constraints.append(Constraint(f"query-allergen-{i}", "ALLERGEN", value, "EXCLUDE", "HARD", "CURRENT_QUERY"))
         match = re.search(r"(\d+)\s*分钟", query)
         if match:
             constraints.append(Constraint("time-limit", "TIME_LIMIT", int(match.group(1)), "LTE", "SOFT", "CURRENT_QUERY"))

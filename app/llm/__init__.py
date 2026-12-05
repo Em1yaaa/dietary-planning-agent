@@ -67,7 +67,9 @@ class TextEndpoint(NamedTuple):
     def thinking_options(self, enabled: bool = False) -> dict[str, Any]:
         if self.platform == "deepseek-official":
             return {"thinking": {"type": "enabled" if enabled else "disabled"}}
-        return {"enable_thinking": enabled}
+        # llama.cpp / vLLM 兼容服务只认 chat_template_kwargs；
+        # 顶层 enable_thinking 会被忽略，导致推理模型把内容全写进 reasoning_content，content 为空。
+        return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}}
 
 
 def text_endpoint(mode: str | None = None) -> TextEndpoint:
@@ -138,10 +140,9 @@ class OpenAICompatibleProvider(LLMProvider):
                 response = self.client.chat.completions.create(
                     model=self.model,
                     messages=[{"role": "system", "content": _SEMANTIC_SYSTEM_PROMPT + (
-                        _EVALUATION_SYSTEM_PROMPT if context.get("evaluation_contract") else "")},
+                        _EVALUATION_SYSTEM_PROMPT if context.get("evaluation_contract") else "") + _STRUCTURED_RESPONSE_HINT},
                               {"role": "user", "content": prompt}],
                     temperature=0,
-                    response_format={"type": "json_object"},
                 )
                 elapsed = (time.perf_counter()-started)*1000
                 content = response.choices[0].message.content or "{}"
@@ -184,7 +185,7 @@ class BailianProvider(OpenAICompatibleProvider):
             "1", "true", "yes", "on",
         }
         self.http = httpx.Client(base_url=self.base_url,
-                                 timeout=httpx.Timeout(connect=5, read=15, write=5, pool=5),
+                                 timeout=httpx.Timeout(connect=5, read=90, write=10, pool=5),
                                  limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                                  headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"})
 
@@ -195,20 +196,50 @@ class BailianProvider(OpenAICompatibleProvider):
         prompt = _semantic_prompt(message, context)
         request_payload = {"model": self.intent_model,
                            "messages": [{"role": "system", "content": _SEMANTIC_SYSTEM_PROMPT + (
-                               _EVALUATION_SYSTEM_PROMPT if context.get("evaluation_contract") else "")},
+                               _EVALUATION_SYSTEM_PROMPT if context.get("evaluation_contract") else "") + _STRUCTURED_RESPONSE_HINT},
                                         {"role": "user", "content": prompt}],
                            "temperature": 0, **self.endpoint.thinking_options(self.enable_thinking),
-                           "max_tokens": 800 if context.get("evaluation_contract") else 450,
-                           "response_format": {"type": "json_object"}}
+                           "max_tokens": 800 if context.get("evaluation_contract") else 450}
         return self._request_with_failover(request_payload, "structured", bool(context.get("evaluation_contract")))
 
-    def generate_reply(self, context: dict[str, Any]) -> tuple[str | None, dict[str, float | None]]:
+    def generate_reply(self, context: dict[str, Any], brief: bool = False) -> tuple[str | None, dict[str, float | None]]:
+        system = _REPLY_SYSTEM_PROMPT + (_BRIEF_HINT if brief else "")
         payload = {"model": self.reply_model,
-                           "messages": [{"role": "system", "content": _REPLY_SYSTEM_PROMPT},
+                           "messages": [{"role": "system", "content": system},
                                         {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
                            "temperature": .2, **self.endpoint.thinking_options(self.enable_thinking),
-                           "max_tokens": 220}
+                           "max_tokens": 110 if brief else 220}
         return self._request_with_failover(payload, "reply", False)
+
+    def generate_reply_stream(self, context: dict[str, Any], brief: bool = True):
+        """真·流式：逐 token 产出。失败时抛异常，由调用方降级成一次性返回。"""
+        system = _REPLY_SYSTEM_PROMPT + (_BRIEF_HINT if brief else "")
+        payload = {"model": self.reply_model,
+                   "messages": [{"role": "system", "content": system},
+                                {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
+                   "temperature": .2, "stream": True,
+                   **self.endpoint.thinking_options(self.enable_thinking),
+                   "max_tokens": 110 if brief else 220}
+        body = json.dumps(payload).encode()
+        with self.http.stream("POST", "/chat/completions", content=body,
+                              headers={"Content-Type": "application/json"}) as response:
+            if response.is_error:
+                response.read()
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if not line or not line.startswith("data: "):
+                    continue
+                chunk = line[6:]
+                if chunk.strip() == "[DONE]":
+                    break
+                try:
+                    event = json.loads(chunk)
+                except Exception:
+                    continue
+                for choice in event.get("choices", []):
+                    delta = (choice.get("delta") or {}).get("content")
+                    if delta:
+                        yield delta
 
     def _request_with_failover(self, payload, stage, stream):
         """Bounded, real-model failover, shared by semantic parsing and replies."""
@@ -224,15 +255,27 @@ class BailianProvider(OpenAICompatibleProvider):
         attempts = 0
         for model in models:
             model_error = None
+            bad_output = ""
             for attempt in range(2):
                 attempts += 1
                 current = {**payload, "model": model}
                 if attempt and isinstance(model_error, httpx.HTTPStatusError) and model_error.response.status_code == 400:
                     current.pop("response_format", None)
-                if stream:
+                repairing = (attempt and stage == "structured"
+                             and isinstance(model_error, (json.JSONDecodeError, ValidationError)))
+                if repairing:
+                    # 把模型自己的错误输出回灌给它并要求按骨架重排；原样重发必然同样失败。
+                    current["messages"] = list(current["messages"]) + [
+                        {"role": "assistant", "content": bad_output[:1500] or "（空回复）"},
+                        {"role": "user", "content": _STRUCTURED_REPAIR_INSTRUCTION},
+                    ]
+                    current["max_tokens"] = max(int(current.get("max_tokens") or 450), 700)
+                    current.pop("stream", None)
+                if stream and not repairing:
                     current["stream"] = True
                 body = json.dumps(current, ensure_ascii=False).encode()
                 ttft = None
+                content = ""
                 try:
                     if stream:
                         parts = []
@@ -269,6 +312,7 @@ class BailianProvider(OpenAICompatibleProvider):
                 except (httpx.HTTPError, TimeoutError, ValidationError, json.JSONDecodeError,
                         KeyError, TypeError, ValueError, AttributeError) as exc:
                     last_error = model_error = exc
+                    bad_output = content
                     unavailable = quota_exhausted(exc) if quota_only else self._model_unavailable(exc)
                     if quota_only and model == preferred and not unavailable:
                         if not attempt and _qwen_error_is_retryable(exc):
@@ -337,6 +381,20 @@ DISH_TYPE 只能使用 SOUP、NOODLE、SIDE_DISH、STAPLE、PROTEIN、VEGETABLE�
 “四菜一汤/四个菜外加一汤”使用 DISH_COUNT=5 和 MENU_BLUEPRINT={\"SOUP\":1,\"NON_SOUP\":4}。
 必须区分整桌总数与同类菜数量：“四道菜/一共四道”才是 DISH_COUNT；已有菜单里说“一个包子就够了/汤留一道/主食只要一个”是 DISH_GROUP_COUNT，value 使用 {\"group\":\"包子\",\"count\":1}，不得把整桌改成一道菜。
 多人中一人吃辣、另一人不吃辣是可协调偏好，不是逻辑冲突；输出对应 PARTICIPANT_CONSTRAINT，不要要求用户二选一。"""
+
+_STRUCTURED_RESPONSE_HINT = """
+输出格式硬约束：只返回一个 JSON 对象（以 { 开头、以 } 结尾）。不要返回 JSON 数组，不要使用 Markdown 代码块，不要在对象之外写任何解释。
+对象骨架（字段名照抄，值按本轮实际情况填写）：
+{"intent":"INITIAL_PLAN","target_scope":{},"target_recipe_names":[],"constraints":[],"preferences":[],"ambiguity":false,"clarification_needed":false,"clarification_question":null}
+没有内容的字段返回空数组、空对象、false 或 null，不要省略字段，也不要把 constraints 单独作为一个数组返回。"""
+
+_STRUCTURED_REPAIR_INSTRUCTION = """上一条回复不是合法的单个 JSON 对象，程序无法解析。
+请重新输出本轮结果：只返回一个 JSON 对象（以 { 开头、以 } 结尾），字段与对象骨架一致；不要数组、不要代码块、不要任何额外说明。"""
+
+_BRIEF_HINT = """
+
+【简洁模式】最多两句话、60 字以内：先说结论（这桌配了什么），再一句关键理由。
+不要罗列每道菜、不要重复菜单、不要复述约束、不要问问题。"""
 
 _REPLY_SYSTEM_PROMPT = """你是方太膳食规划助手。请用自然、简洁的纯文本中文回答用户，不使用 Markdown、星号或编号长列表。
 只能依据输入 JSON 中已经由程序校验完成的 current_menu、plan_diff、effective_constraints 和 validation 作答。
@@ -408,16 +466,36 @@ def _message_content_as_text(content: Any) -> str:
 
 
 def _extract_json_object(content: Any) -> dict[str, Any]:
+    """从模型回复里取出单个 JSON 对象，容忍代码块、单元素数组与前后散文。"""
     if isinstance(content, dict):
         return content
-    content = _message_content_as_text(content)
-    start, end = content.find("{"), content.rfind("}")
-    if start < 0 or end <= start:
-        raise json.JSONDecodeError("JSON object not found", content, 0)
-    value = json.loads(content[start:end + 1])
-    if not isinstance(value, dict):
-        raise json.JSONDecodeError("JSON object expected", content, start)
-    return value
+    text = _message_content_as_text(content).strip()
+    if text.startswith("```"):
+        text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```")).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        # 模型偶尔把对象包成 [{...}]；裸约束数组属于语义缺失，交给重试，绝不猜。
+        objects = [item for item in parsed if isinstance(item, dict)]
+        if len(parsed) == 1 and len(objects) == 1:
+            return objects[0]
+        raise json.JSONDecodeError("JSON object expected", text, 0)
+    decoder = json.JSONDecoder()
+    position = text.find("{")
+    while position >= 0:
+        try:
+            candidate, _ = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(candidate, dict):
+            return candidate
+        position = text.find("{", position + 1)
+    raise json.JSONDecodeError("JSON object not found", text, 0)
 
 
 def _normalize_llm_payload(value: dict[str, Any]) -> dict[str, Any]:

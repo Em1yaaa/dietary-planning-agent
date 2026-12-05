@@ -32,7 +32,7 @@ def test_alternative_main_dish_member_tastes_and_total_time_are_jointly_satisfie
     assert validation["choice_groups"][0]["passed"]
     assert validation["member_constraints"]["passed"]
     assert validation["total_time_passed"]
-    assert result["meal_analysis"]["ingredient_reuse"]["coverage"] >= .60
+    assert result["group_analysis"]["ingredient_reuse"]["coverage"] >= .60
 
 
 def test_noodle_plus_mild_side_dish_is_not_confused_with_fish_vermicelli() -> None:

@@ -1,142 +1,22 @@
-# 分层容器化部署，同时兼容 Docker Compose 与 Podman Compose：
-#   docker compose up -d
-#   podman compose up -d
-#
-# 默认只起 3 个容器，与作品报告第 19 页「Neo4j 图数据库 / FastAPI 应用 / Nginx 前端」
-# 三容器口径完全一致：
-#   neo4j   图谱存储与查询
-#   backend LangChain 多链编排 + 检索 + 组菜 + 校验
-#   frontend Nginx 静态资源与接口反代（SSE 不缓冲）
-#
-# 可选增强服务放在 profile 里，按需开启，不影响默认三容器：
-#   docker compose --profile full-stack up -d     # 加 mysql（业务库）+ chroma（向量库）
-#   docker compose --profile local-model up -d    # 加 model-gateway（本地 vLLM）
 services:
-  neo4j:
-    image: neo4j:5.26-community
-    container_name: fotile-neo4j
-    environment:
-      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-change-me-neo4j-password}
-      NEO4J_server_memory_heap_initial__size: 512m
-      NEO4J_server_memory_heap_max__size: 1G
-    volumes:
-      - neo4j_data:/data
-    ports:
-      - "7474:7474"   # 浏览器控制台
-      - "7687:7687"   # Bolt
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 20
-      start_period: 30s
-    restart: unless-stopped
-
-  mysql:
-    image: mysql:8.0
-    container_name: fotile-mysql
-    profiles: ["full-stack"]
-    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
-    environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-mysql-password}
-      MYSQL_DATABASE: fotile_diet
-    volumes:
-      - mysql_data:/var/lib/mysql
-    ports: ["3306:3306"]
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-change-me-mysql-password}"]
-      interval: 10s
-      timeout: 5s
-      retries: 24
-      start_period: 40s
-    restart: unless-stopped
-
-  chroma:
-    profiles: ["full-stack"]
-    image: chromadb/chroma:1.5.9
-    container_name: fotile-chroma
-    environment:
-      IS_PERSISTENT: "TRUE"
-      ANONYMIZED_TELEMETRY: "FALSE"
-      CHROMA_SERVER_HTTP_PORT: "8000"
-    volumes:
-      - chroma_data:/data
-    ports: ["8010:8000"]
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8000/api/v2/heartbeat',timeout=3)\""]
-      interval: 10s
-      timeout: 5s
-      retries: 24
-      start_period: 20s
-    restart: unless-stopped
-
   backend:
     build: .
-    container_name: fotile-backend
-    env_file:
-      - .env
     environment:
-      # 容器内通过服务名访问依赖，覆盖 .env 中的宿主机地址
-      NEO4J_URI: bolt://neo4j:7687
-      NEO4J_USERNAME: neo4j
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-me-neo4j-password}
-      NEO4J_DATABASE: neo4j
-      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD:-change-me-mysql-password}@mysql:3306/fotile_diet?charset=utf8mb4
-      CHROMA_URL: http://chroma:8000
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
     volumes:
       - ./参考资料:/app/参考资料:ro
       - ./data:/app/data
       - ./evaluation/reports:/app/evaluation/reports
     ports: ["8000:8000"]
-    depends_on:
-      neo4j:
-        condition: service_healthy
-      mysql:
-        condition: service_healthy
-        required: false
-      # mysql / chroma 在 full-stack profile 里，默认不启动；required: false 让三容器部署不被卡住
-      chroma:
-        condition: service_healthy
-        required: false
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 40s
-    restart: unless-stopped
-
-  # 模型推理容器：本地 vLLM 网关未修复时可整体注释，backend 走云端 DashScope（LLM_PROVIDER=qwen）
-  model-gateway:
-    image: vllm/vllm-openai:latest
-    container_name: fotile-model
-    profiles: ["local-model"]
-    command: ["--model", "/models/Qwen3.8-27B-NVFP4", "--served-model-name", "Qwen3.8-27B-NVFP4", "--port", "8001"]
-    volumes:
-      - ${MODEL_DIR:-./models}:/models:ro
-    ports: ["8001:8001"]
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    restart: unless-stopped
-
   frontend:
     image: nginx:1.27-alpine
-    container_name: fotile-frontend
     volumes:
       - ./frontend/build:/usr/share/nginx/html:ro
-      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     ports: ["5173:80"]
-    depends_on:
-      backend:
-        condition: service_started
-    restart: unless-stopped
-
-volumes:
-  neo4j_data:
-  mysql_data:
-  chroma_data:
+    depends_on: [backend]

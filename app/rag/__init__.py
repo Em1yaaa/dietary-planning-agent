@@ -33,6 +33,23 @@ BM25_WEIGHT = float(os.getenv("RAG_BM25_WEIGHT", "0.85"))
 DENSE_WEIGHT = float(os.getenv("RAG_DENSE_WEIGHT", "0.15"))
 
 
+def _read_faiss_index(faiss_module: Any, index_path: Path):
+    """读取 FAISS 索引：先按字节反序列化，绕开窄字符 fopen 对中文路径的限制。"""
+    try:
+        data = np.frombuffer(index_path.read_bytes(), dtype=np.uint8)
+        return faiss_module.deserialize_index(data)
+    except Exception:
+        return faiss_module.read_index(str(index_path))
+
+
+def _write_faiss_index(faiss_module: Any, index: Any, index_path: Path) -> None:
+    """写出 FAISS 索引：同样走字节序列化，避免中文路径写失败。"""
+    try:
+        index_path.write_bytes(faiss_module.serialize_index(index).tobytes())
+    except Exception:
+        faiss_module.write_index(index, str(index_path))
+
+
 def tokenize(text: str) -> list[str]:
     compact = "".join(text.lower().split())
     return [compact[i:i + 2] for i in range(max(0, len(compact) - 1))] or [compact]
@@ -156,7 +173,7 @@ class FaissVectorIndex:
             if stored.get("ids") == expected and stored.get("schema_version") == INDEX_SCHEMA_VERSION:
                 import faiss
 
-                index = faiss.read_index(str(index_path))
+                index = _read_faiss_index(faiss, index_path)
                 obj = cls.__new__(cls)
                 obj._faiss, obj.ids, obj.dimension = faiss, expected, index.d
                 obj.index_dir, obj.index = index_dir, index
@@ -166,7 +183,7 @@ class FaissVectorIndex:
         return obj
 
     def save(self) -> None:
-        self._faiss.write_index(self.index, str(self.index_dir / "recipes.faiss"))
+        _write_faiss_index(self._faiss, self.index, self.index_dir / "recipes.faiss")
         (self.index_dir / "recipes.faiss.ids.json").write_text(
             json.dumps({"ids": self.ids, "schema_version": INDEX_SCHEMA_VERSION,
                         "dimension": self.dimension, "built_at": time.time()}, ensure_ascii=False),

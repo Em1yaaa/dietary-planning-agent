@@ -7,8 +7,7 @@ dependencies = [
   "fastapi>=0.115", "uvicorn>=0.30", "pydantic>=2.7", "httpx>=0.27",
   "PyYAML>=6.0", "numpy>=1.26,<2.0", "SQLAlchemy>=2.0", "rank-bm25>=0.2.2",
   "ortools>=9.10,<9.12", "openai>=1.50", "neo4j>=5.26,<7", "pypdf>=5.0,<7",
-  "PyMuPDF>=1.24,<2", "langchain-core>=1.8,<2", "langchain-openai>=1.8,<2", "langchain-classic>=1,<2",
-  "faiss-cpu>=1.16,<2", "chromadb>=1.5,<2", "PyMySQL>=1.1,<2"
+  "PyMuPDF>=1.24,<2"
 ]
 
 [project.optional-dependencies]
@@ -35,7 +34,3 @@ exclude = [
     "scripts*",
     "参考资料*"
 ]
-
-[tool.setuptools.package-data]
-"app.product" = ["recipe_images.json"]
-"app.nutrition" = ["sr_legacy.csv"]

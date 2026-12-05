@@ -1,5 +1,5 @@
 from app.core import RecipeRepository, load_profiles
-from app.optimization import HouseholdMenuOptimizer, CompatibilityMatrix
+from app.optimization import BanquetOptimizer, CompatibilityMatrix
 
 
 def test_compatibility_matrix_and_cpsat():
@@ -8,7 +8,7 @@ def test_compatibility_matrix_and_cpsat():
     recipes = repository.recipes[:100]
     matrix = CompatibilityMatrix().build(users, recipes)
     assert set(matrix) == {"1", "2"}
-    selected, report = HouseholdMenuOptimizer().optimize(recipes, users, matrix, 3)
+    selected, report = BanquetOptimizer().optimize(recipes, users, matrix, 3)
     assert len(selected) == 3
     assert report["solver"] == "OR-Tools CP-SAT"
     for user in users:

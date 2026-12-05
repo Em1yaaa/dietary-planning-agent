@@ -1,6 +1,5 @@
 @echo off
 setlocal
-set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%PSModulePath%"
 title Fotile Dietary Planning - Start All
 cd /d "%~dp0"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\one_click_start.ps1" %*

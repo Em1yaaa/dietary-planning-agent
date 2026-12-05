@@ -30,9 +30,9 @@ def render(source: Path, name: str):
     pdfmetrics.registerFont(TTFont("Chinese", "C:/Windows/Fonts/simhei.ttf"))
     pdfmetrics.registerFont(TTFont("Mono", "C:/Windows/Fonts/consola.ttf"))
     base = {"fontName": "Chinese", "wordWrap": "CJK", "alignment": TA_LEFT, "textColor": colors.HexColor("#20342e")}
-    body = ParagraphStyle("body", fontSize=10, leading=14.2, spaceAfter=4, **base)
+    body = ParagraphStyle("body", fontSize=10, leading=14.5, spaceAfter=5, **base)
     heading = ParagraphStyle("heading", fontSize=15, leading=21, spaceBefore=12, spaceAfter=8, keepWithNext=True, **base)
-    title = ParagraphStyle("title", fontSize=24, leading=34, spaceAfter=17, **base)
+    title = ParagraphStyle("title", fontSize=24, leading=34, spaceAfter=22, **base)
     code = ParagraphStyle("code", fontSize=8.2, leading=12, spaceAfter=1, **base)
     cell = ParagraphStyle("cell", fontSize=8.5, leading=13, **base)
     story = []
@@ -42,7 +42,6 @@ def render(source: Path, name: str):
     index = 0
 
     def clean(text):
-        text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
         return html.escape(text.replace("`", "").replace("**", ""))
 
     while index < len(lines):
@@ -106,7 +105,7 @@ def render(source: Path, name: str):
     def footer(canvas, doc):
         canvas.setFont("Chinese", 8)
         canvas.setFillColor(colors.HexColor("#62776f"))
-        canvas.drawString(52, 30, "方太家庭膳食智能决策 Agent  |  接口协议 2026-10-08   文档修订 2026-11-29")
+        canvas.drawString(52, 30, "方太家庭膳食智能决策 Agent  |  正式评测版 2026-10-08")
         canvas.drawRightString(A4[0] - 52, 30, f"{doc.page}")
         canvas.setStrokeColor(colors.HexColor("#d0dcd6"))
         canvas.line(52, 43, A4[0] - 52, 43)

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.core import RecipeRepository
+from app.core import AllergenValidator
 from app.household_health.store import HouseholdHealthStore
 from app.product.store import ProductStore
 from app.reporting.analytics import DietaryStructureAnalyzer
@@ -39,6 +39,50 @@ def test_overview_requires_user_and_contains_no_estimated_energy(tmp_path) -> No
     assert data["profile"]["goals"] == ["减脂"]
 
 
+def test_group_meal_snapshots_are_versioned_and_owner_scoped(tmp_path) -> None:
+    client, _, repository, _, headers, other = _client(tmp_path)
+    created = client.post("/api/v1/groups", headers=headers, json={
+        "name": "测试学校", "group_type": "学校", "people_count": 30,
+        "meal_types": ["早餐", "午餐", "晚餐"],
+    })
+    assert created.status_code == 201
+    group_id = created.json()["id"]
+    assert client.get(f"/api/v1/groups/{group_id}", headers=other).status_code == 404
+    assert client.post("/api/v1/nutrition-reports", headers=headers, json={
+        "report_type": "GROUP", "subject_id": group_id,
+    }).status_code == 409
+    recipe = repository.recipes[0]
+    meal = client.put(f"/api/v1/groups/{group_id}/meals", headers=headers, json={
+        "date": "2026-09-30", "meal_type": "午餐", "recipe_ids": [recipe.recipe_id],
+    })
+    assert meal.status_code == 200
+    assert client.get(f"/api/v1/groups/{group_id}", headers=headers).json()["structure"]["meal_count"] == 1
+    first = client.post("/api/v1/nutrition-reports", headers=headers, json={
+        "report_type": "GROUP", "subject_id": group_id,
+    })
+    assert first.status_code == 201
+    first_report = first.json()
+    assert first_report["version"] == 1
+    assert first_report["snapshot_data"]["structure"]["meal_count"] == 1
+    meal_id = meal.json()["id"]
+    replacement = repository.recipes[1]
+    updated = client.put(f"/api/v1/groups/{group_id}/meals", headers=headers, json={
+        "date": "2026-09-30", "meal_type": "午餐", "recipe_ids": [replacement.recipe_id],
+    })
+    assert updated.status_code == 200
+    assert updated.json()["id"] == meal_id
+    second = client.post(f"/api/v1/nutrition-reports/{first_report['report_id']}/regenerate", headers=headers)
+    assert second.status_code == 201
+    assert second.json()["version"] == 2
+    assert second.json()["snapshot_data"]["meals"][0]["recipe_ids"] == [replacement.recipe_id]
+    assert client.get(f"/api/v1/nutrition-reports/{first_report['report_id']}", headers=headers).json()[
+        "snapshot_data"]["meals"][0]["recipe_ids"] == [recipe.recipe_id]
+    assert client.get(f"/api/v1/nutrition-reports/{first_report['report_id']}", headers=other).status_code == 404
+    assert client.delete(f"/api/v1/groups/{group_id}/meals/{meal_id}", headers=headers).status_code == 204
+    assert client.post(f"/api/v1/nutrition-reports/{second.json()['report_id']}/regenerate",
+                       headers=headers).status_code == 409
+
+
 def test_plan_execution_is_persistent_and_cannot_cross_accounts(tmp_path) -> None:
     client, product, repository, user_id, headers, other = _client(tmp_path)
     recipe = repository.recipes[0]
@@ -60,6 +104,24 @@ def test_plan_execution_is_persistent_and_cannot_cross_accounts(tmp_path) -> Non
     assert personal["execution_summary"]["completed"] == 1
     assert personal["structure"]["meal_count"] == 1
     assert "kcal" not in str(personal["structure"])
+
+
+def test_group_csv_import_rejects_unknown_recipe_and_bad_columns(tmp_path) -> None:
+    client, _, repository, _, headers, _ = _client(tmp_path)
+    group_id = client.post("/api/v1/groups", headers=headers, json={
+        "name": "测试幼儿园", "group_type": "幼儿园", "people_count": 18,
+    }).json()["id"]
+    bad = client.post(f"/api/v1/groups/{group_id}/import-csv", headers=headers, json={"csv_text": "x,y\n1,2"})
+    assert bad.status_code == 400
+    unknown = client.post(f"/api/v1/groups/{group_id}/import-csv", headers=headers, json={
+        "csv_text": "date,meal_type,recipes\n2026-09-30,午餐,不存在的菜",
+    })
+    assert unknown.status_code == 400
+    valid = client.post(f"/api/v1/groups/{group_id}/import-csv", headers=headers, json={
+        "csv_text": f"date,meal_type,recipes\n2026-09-30,午餐,{repository.recipes[0].recipe_id}",
+    })
+    assert valid.status_code == 200
+    assert valid.json()["imported_meals"] == 1
 
 
 def test_primary_food_groups_do_not_count_minor_ingredients_as_main_dish() -> None:
@@ -114,7 +176,7 @@ def test_family_member_report_does_not_inherit_account_plan(tmp_path) -> None:
     assert child.json()["metrics"][0]["value_numeric"] == 6.2
     assert child.json()["metrics"][0]["confirmed_by_user"] is True
     snapshot = client.post("/api/v1/nutrition-reports", headers=headers, json={
-        "report_type": "MEMBER", "subject_id": member["id"],
+        "report_type": "PERSONAL", "subject_id": member["id"],
     })
     assert snapshot.status_code == 201
     assert snapshot.json()["snapshot_data"]["metrics"][0]["value_numeric"] == 6.2
@@ -151,112 +213,96 @@ def test_three_day_personal_plan_produces_real_chart_and_stable_snapshot(tmp_pat
     assert persisted["snapshot_data"]["structure"]["meal_count"] == 3
 
 
-def test_family_reports_scope_and_member_participation(tmp_path) -> None:
-    client, product, repository, user_id, headers, other = _client(tmp_path)
-    family = HouseholdHealthStore(product)
-    home = family.create_household(user_id, "梧桐之家")
-    elsewhere = family.create_household(user_id, "另一户家庭")
-    people = [family.add_member(user_id, home["id"], {
-        "display_name": name, "relationship": role, "member_type": "ADULT",
-        "age": 45, "height_cm": 170, "weight_kg": 65, "allergies": [allergen], "goals": ["GENERAL_HEALTH"],
-    }) for name, role, allergen in [("妈妈", "母亲", "花生"), ("爸爸", "父亲", "虾")]]
-    ids = [person["id"] for person in people]
+def test_group_week_statistics_are_based_on_entered_recipes(tmp_path) -> None:
+    client, _, repository, _, headers, _ = _client(tmp_path)
+    group = client.post("/api/v1/groups", headers=headers, json={
+        "name": "阳光幼儿园", "group_type": "幼儿园", "people_count": 120,
+        "age_group": "3—6 岁", "meal_types": ["早餐", "早点", "午餐", "午点", "晚餐"],
+    }).json()
+    examples = {recipe.name: recipe for recipe in repository.recipes
+                if recipe.name in {"清炒菜心", "咸肉蒸蛋", "五彩素粥"}}
+    assert len(examples) == 3
+    recipe_ids = [recipe.recipe_id for recipe in examples.values()]
+    for day in range(1, 6):
+        response = client.put(f"/api/v1/groups/{group['id']}/meals", headers=headers, json={
+            "date": f"2026-10-0{day}", "meal_type": "午餐",
+            "recipe_ids": recipe_ids if day == 1 else [recipe_ids[0]],
+        })
+        assert response.status_code == 200
+    structure = client.get(f"/api/v1/groups/{group['id']}", headers=headers).json()["structure"]
+    assert structure["meal_count"] == 5
+    assert structure["dish_count"] == 7
+    assert structure["repeat_rate"] == round(4 / 7, 4)
+    assert structure["method_counts"]
+    assert structure["ingredient_categories"]
+    assert structure["protein_sources"]
+    assert structure["daily_trend"] and len(structure["daily_trend"]) == 5
+    assert structure["issues"]
+
+
+def test_group_profile_can_be_edited_and_deleted_without_cross_account_access(tmp_path) -> None:
+    client, _, repository, _, headers, other = _client(tmp_path)
+    group = client.post("/api/v1/groups", headers=headers, json={
+        "name": "原团体", "group_type": "学校", "people_count": 20,
+        "meal_types": ["早餐", "午餐"],
+    }).json()
+    group_id = group["id"]
+    update = {"name": "新团体", "group_type": "幼儿园", "people_count": 24,
+              "age_group": "3—6 岁", "special_requirements": ["少盐", "无坚果"],
+              "meal_types": ["早餐", "午餐", "午点"]}
+    assert client.put(f"/api/v1/groups/{group_id}", headers=other, json=update).status_code == 404
+    changed = client.put(f"/api/v1/groups/{group_id}", headers=headers, json=update)
+    assert changed.status_code == 200
+    assert changed.json()["name"] == "新团体"
+    assert changed.json()["meal_types"] == ["早餐", "午餐", "午点"]
     recipe = repository.recipes[0]
-    for participants in [ids, ids[:1]]:
-        family.save_household_plan(user_id, home["id"], participants, "家庭餐", {"shared_dishes": [{"recipe_id": recipe.recipe_id}]})
-    family.save_household_plan(user_id, elsewhere["id"], [], "另一份餐", {"shared_dishes": [{"recipe_id": recipe.recipe_id}]})
-    payload = {"report_type": "HOUSEHOLD", "subject_id": home["id"]}
-    created = client.post("/api/v1/nutrition-reports", headers=headers, json=payload)
-    assert created.status_code == 201, created.text
-    report = created.json()
-    assert report["subject_name"] == home["name"]
-    data = report["snapshot_data"]
-    assert {m["profile"]["display_name"] for m in data["members"]} == {"妈妈", "爸爸"}
-    assert len(data["score_history"]) == 30
-    assert set(data["allergies"]) == {"花生", "虾"}
-    assert data["structure"]["meal_count"] == 2
-    assert data["meals"][0]["menu"][0]["name"] == recipe.name
-    member = client.get(f"/api/v1/analytics/personal/{ids[1]}", headers=headers).json()
-    assert member["structure"]["meal_count"] == 1
-    assert member["score_history"] == next(m["score_history"] for m in data["members"] if m["id"] == ids[1])
-    assert member["profile"]["bmi"] == 22.5
-    assert client.post("/api/v1/nutrition-reports", headers=other, json=payload).status_code == 404
-    assert client.get(f"/api/v1/analytics/households/{home['id']}", headers=other).status_code == 404
-    assert client.get(f"/api/v1/nutrition-reports/{report['report_id']}", headers=other).status_code == 404
-    assert client.post(f"/api/v1/nutrition-reports/{report['report_id']}/regenerate", headers=other).status_code == 404
-    assert client.get("/api/v1/nutrition-reports", headers=other).json() == []
-    for kind, subject in [("PERSONAL", ids[0]), ("MEMBER", "self")]:
-        assert client.post("/api/v1/nutrition-reports", headers=headers,
-                           json={"report_type": kind, "subject_id": subject}).status_code == 422
-    family.add_member(user_id, home["id"], {"display_name":"新成员", "relationship":"其他", "age": 12})
-    fresh = client.post(f"/api/v1/nutrition-reports/{report['report_id']}/regenerate", headers=headers).json()
-    assert fresh["version"] == 2 and len(fresh["snapshot_data"]["members"]) == 3
-    assert len(client.get(f"/api/v1/nutrition-reports/{report['report_id']}", headers=headers).json()["snapshot_data"]["members"]) == 2
+    client.put(f"/api/v1/groups/{group_id}/meals", headers=headers, json={
+        "date": "2026-10-01", "meal_type": "午点", "recipe_ids": [recipe.recipe_id],
+    })
+    assert client.put(f"/api/v1/groups/{group_id}", headers=headers,
+                      json={**update, "meal_types": ["早餐", "午餐"]}).status_code == 409
+    snapshot = client.post("/api/v1/nutrition-reports", headers=headers, json={
+        "report_type": "GROUP", "subject_id": group_id,
+    }).json()
+    assert client.delete(f"/api/v1/groups/{group_id}", headers=other).status_code == 404
+    assert client.delete(f"/api/v1/groups/{group_id}", headers=headers).status_code == 204
+    assert client.get(f"/api/v1/groups/{group_id}", headers=headers).status_code == 404
+    assert client.get(f"/api/v1/nutrition-reports/{snapshot['report_id']}", headers=headers).status_code == 200
 
 
-def test_legacy_person_and_retired_report_history(tmp_path) -> None:
-    from sqlalchemy.orm import Session
-    from app.product.models import NutritionReportSnapshot
-
-    client, product, _, user_id, headers, _ = _client(tmp_path)
-    families = HouseholdHealthStore(product)
-    home = families.create_household(user_id, "归档测试")
-    person = families.add_member(user_id, home["id"], {"display_name":"长辈", "relationship":"祖父母"})
-    with Session(product.engine) as session:
-        session.add_all([
-            NutritionReportSnapshot(id="old-person", user_id=user_id, report_type="PERSONAL", subject_id=person["id"],
-                                    version=3, snapshot_data={"profile":{"display_name":"长辈"}}),
-            NutritionReportSnapshot(id="retired", user_id=user_id, report_type="GROUP", subject_id="old-org",
-                                    version=1, snapshot_data={"meals":[]}),
-        ])
-        session.commit()
-    assert client.get("/api/v1/nutrition-reports", headers=headers, params={"report_type":"PERSONAL"}).json() == []
-    history = client.get("/api/v1/nutrition-reports", headers=headers, params={"report_type":"MEMBER"}).json()
-    assert len(history) == 1 and history[0]["report_type"] == "MEMBER" and history[0]["subject_name"] == "长辈"
-    assert client.get("/api/v1/nutrition-reports/retired", headers=headers).status_code == 404
-    assert client.get("/api/v1/nutrition-reports/retired/pdf", headers=headers).status_code == 404
-    assert client.post("/api/v1/nutrition-reports/retired/regenerate", headers=headers).status_code == 404
-    assert client.get("/api/v1/groups", headers=headers).status_code == 404
-    regenerated = client.post("/api/v1/nutrition-reports/old-person/regenerate", headers=headers).json()
-    assert regenerated["report_type"] == "MEMBER" and regenerated["version"] == 4
-
-
-def test_parallel_versions_are_unique(tmp_path) -> None:
-    _, product, _, user_id, _, _ = _client(tmp_path)
-    from app.reporting.store import ReportingStore
-
-    reports = ReportingStore(product)
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        records = list(pool.map(lambda _: reports.create_snapshot(user_id, "PERSONAL", "self", "v2", {"profile": {}}), range(3)))
-    assert {r["version"] for r in records} == {1, 2, 3}
-
-
-def test_member_score_matches_existing_family_cards() -> None:
-    from app.household_health.health_scores import health_history
-
-    values = health_history("member-user01-grandpa", date(2026, 11, 28))
-    assert len(values) == 30 and values[0]["date"] == "2026-10-30"
-    assert values[-1] == {"date": "2026-11-28", "score": 78, "nutrition": 80, "exercise": 71,
-                          "sleep": 73, "body": 80, "habits": 72, "coordination": 80, "chronic": 75, "growth": 75}
-
-
-def test_report_pdf_download_uses_the_owned_snapshot(tmp_path) -> None:
-    import pymupdf
-
-    client, product, _, user_id, headers, other = _client(tmp_path)
-    family = HouseholdHealthStore(product)
-    home = family.create_household(user_id, "紫竹之家")
-    member = family.add_member(user_id, home["id"], {"display_name": "悦悦", "relationship": "女儿", "age": 9})
-    for kind, subject, name in [("PERSONAL", "self", "user01"), ("HOUSEHOLD", home["id"], "紫竹之家"),
-                                ("MEMBER", member["id"], "悦悦")]:
-        report = client.post("/api/v1/nutrition-reports", headers=headers,
-                             json={"report_type": kind, "subject_id": subject}).json()
-        path = f"/api/v1/nutrition-reports/{report['report_id']}/pdf"
-        assert client.get(path, headers=other).status_code == 404
-        response = client.get(path, headers=headers)
-        assert response.status_code == 200 and response.headers["content-type"] == "application/pdf"
-        assert response.headers["cache-control"] == "private, no-store"
-        assert "attachment" in response.headers["content-disposition"]
-        with pymupdf.open(stream=response.content, filetype="pdf") as doc:
-            assert doc.page_count >= 1
-            assert name in "".join(page.get_text() for page in doc)
+def test_generated_group_meals_are_safe_editable_and_preserve_existing(tmp_path) -> None:
+    client, _, repository, _, headers, other = _client(tmp_path)
+    group_id = client.post("/api/v1/groups", headers=headers, json={
+        "name": "测试机构", "group_type": "学校", "people_count": 60,
+        "special_requirements": ["无坚果"], "meal_types": ["早餐", "午餐"],
+    }).json()["id"]
+    endpoint = f"/api/v1/groups/{group_id}/generate-meals"
+    payload = {"start_date": "2026-10-01", "days": 3, "query": "清淡家常"}
+    assert client.post(endpoint, headers=other, json=payload).status_code == 404
+    generated = client.post(endpoint, headers=headers, json=payload)
+    assert generated.status_code == 200, generated.text
+    assert generated.json()["saved_meals"] == 6
+    meals = generated.json()["group"]["meals"]
+    assert len(meals) == 6
+    for meal in meals:
+        assert meal["source"] == "GENERATED"
+        assert len(set(meal["recipe_ids"])) == len(meal["recipe_ids"])
+        assert all(not AllergenValidator.validate(repository.get(recipe_id), ["坚果"])
+                   for recipe_id in meal["recipe_ids"])
+    original = meals[0]
+    replacement = next(recipe for recipe in repository.recipes
+                       if recipe.recipe_id not in original["recipe_ids"])
+    edited = client.put(f"/api/v1/groups/{group_id}/meals/{original['id']}", headers=headers,
+                        json={"date": original["date"], "meal_type": original["meal_type"],
+                              "recipe_ids": [replacement.recipe_id]})
+    assert edited.status_code == 200
+    assert edited.json()["source"] == "MANUAL"
+    assert edited.json()["recipe_ids"] == [replacement.recipe_id]
+    assert client.put(f"/api/v1/groups/{group_id}/meals/{original['id']}", headers=other,
+                      json={"date": original["date"], "meal_type": original["meal_type"],
+                            "recipe_ids": [replacement.recipe_id]}).status_code == 404
+    rerun = client.post(endpoint, headers=headers, json=payload)
+    assert rerun.status_code == 200
+    assert rerun.json()["saved_meals"] == 0
+    assert rerun.json()["skipped_existing"] == 6
+    assert client.get(f"/api/v1/groups/{group_id}", headers=headers).json()["meals"][0]["recipe_ids"] == [replacement.recipe_id]

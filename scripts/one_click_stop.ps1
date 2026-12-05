@@ -34,12 +34,6 @@ function Test-TcpPort {
         [int]$TimeoutMilliseconds = 800
     )
 
-    if ($ComputerName -eq "localhost") {
-        if (Test-TcpPort -ComputerName "127.0.0.1" -PortNumber $PortNumber -TimeoutMilliseconds $TimeoutMilliseconds) {
-            return $true
-        }
-        $ComputerName = "::1"
-    }
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $connection = $client.BeginConnect($ComputerName, $PortNumber, $null, $null)

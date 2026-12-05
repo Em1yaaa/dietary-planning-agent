@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 class SpaRequestHandler(SimpleHTTPRequestHandler):
     """Serve the Vite production build and fall back to index.html for app routes."""
 
-    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".webp": "image/webp"}
     backend_host = "127.0.0.1"
     backend_port = 8000
 
@@ -37,7 +36,6 @@ class SpaRequestHandler(SimpleHTTPRequestHandler):
                 if key.lower() not in hop_headers | {"server", "date"}:
                     self.send_header(key, value)
             self.send_header("X-Fotile-API-Proxy", "competition-2026-10-08")
-            self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             # Bypass the static file cache-header policy.
             super().end_headers()
@@ -83,9 +81,7 @@ class SpaRequestHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self) -> None:
         request_path = urlsplit(self.path).path
-        if self.is_api():
-            self.send_header("Cache-Control", "no-store")
-        elif request_path.endswith(".html") or request_path in {"/", ""}:
+        if request_path.endswith(".html") or request_path in {"/", ""}:
             self.send_header("Cache-Control", "no-cache")
         else:
             self.send_header("Cache-Control", "public, max-age=3600")
