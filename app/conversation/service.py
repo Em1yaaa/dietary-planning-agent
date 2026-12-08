@@ -11,6 +11,19 @@ from dataclasses import replace
 
 # 每个线程当前这轮的话术模式：model=同步生成 / defer=交给外层流式生成
 REPLY_MODE = threading.local()
+
+# 流式过程中的轻量进度：让用户看到在做事情，而不是干等
+PROGRESS = threading.local()
+
+
+def _progress(label):
+    cb = getattr(PROGRESS, 'cb', None)
+    if cb is not None:
+        try:
+            cb(label)
+        except Exception:
+            pass
+
 from itertools import combinations
 from typing import Any
 
@@ -191,7 +204,40 @@ class ConversationAgentService:
             state.last_focus = focused
             state.last_mentioned_recipe = focused
         state_delta = StateDelta(reset_mode=frame.reset_mode)
-        single_swap = bool(old_menu) and (
+
+        # ① 用户点名要"过敏/忌口"里的东西：直接拒绝并冻结菜单，绝不偷偷换菜
+        _blocked = self._blocked_request(message, profile)
+        if _blocked:
+            _noun, _allergen = _blocked
+            intent = intent.model_copy(update={
+                "action": IntentAction.CLARIFY,
+                "needs_clarification": True,
+                "clarification_question": (
+                    "没法加「%s」——你的档案里标注了对「%s」过敏，这是安全红线，菜单保持不动。"
+                    "想补蛋白或换个口味，我可以按不碰「%s」的前提帮你挑。" % (_noun, _allergen, _allergen)
+                ),
+            })
+
+        # ② "全换成辣的/整桌都要辣"：这是重配整桌，不是换一道
+        if re.search(r"(?:全|都|整桌|全部).{0,6}换成.{0,6}辣|全都?要辣|整桌.{0,4}辣", message or ""):
+            intent = intent.model_copy(update={"action": IntentAction.REPLAN_ALL})
+
+        batch_targets: list[str] = []
+        _batch_n = self._parse_replace_count(message, len(old_menu))
+        if _batch_n and old_menu:
+            if _batch_n >= len(old_menu) and len(old_menu) >= 2:
+                intent = intent.model_copy(update={"action": IntentAction.REPLAN_ALL})
+            elif _batch_n > 1:
+                batch_targets = self._pick_batch_targets(old_menu, _batch_n)
+                if batch_targets:
+                    # "换三道"不该被当成"你想换哪三道"来追问——数量已经明确，直接批量换
+                    intent = intent.model_copy(update={
+                        "needs_clarification": False,
+                        "clarification_question": None,
+                        "action": IntentAction.REPLACE_MATCHING_DISHES,
+                        "replace_count": len(batch_targets),
+                    })
+        single_swap = bool(old_menu) and not batch_targets and (
             intent.action == IntentAction.REPLACE_ONE or
             (intent.action == IntentAction.REPLACE_SPECIFIC_DISH and (intent.replace_count or 1) == 1)
         )
@@ -277,6 +323,32 @@ class ConversationAgentService:
         reduced = {t for t, direction in intent.taste_adjustments.items() if direction < 0}
         if reduced:
             self.reducer.relax_tastes(state, reduced, state_delta)
+        # 撤销一致性：用户明说"不要清淡了/别太清淡"，风格约束必须真的失效，
+        # 而不是只加一道辣菜把原约束留在 active_constraints 里（说的和做的不一致）。
+        # 用户主动要辣 = 撤销"清淡"（两者本来就冲突），但保留"家常"等其他风格
+        _wants_spicy = bool(re.search(r"想吃辣|来点辣|要辣|换成辣|重辣|加辣|微辣", message or "")) \
+            or bool({"辣", "麻辣", "香辣"} & set(intent.include_tastes or []))
+        if _wants_spicy and state.style_preferences & {"LIGHT", "LIGHT_FRESH"}:
+            state.style_preferences -= {"LIGHT", "LIGHT_FRESH"}
+            self.reducer._deactivate(
+                state,
+                lambda rec: rec.target_type.value == "STYLE" and str(rec.target) in {"LIGHT", "LIGHT_FRESH"},
+                state_delta,
+            )
+        _revoke_light = bool(re.search(r"(?:不要|不用|别|取消|不再)(?:那么|太)?清淡", message or ""))
+        _revoke_rich = bool(re.search(r"(?:不要|不用|别|取消|不再)(?:那么|太)?(?:重口|重味|油腻)", message or ""))
+        if _revoke_light or _revoke_rich:
+            _styles = set()
+            if _revoke_light:
+                _styles |= {"LIGHT", "LIGHT_FRESH"}
+            if _revoke_rich:
+                _styles |= {"RICH"}
+            state.style_preferences -= _styles
+            self.reducer._deactivate(
+                state,
+                lambda rec: rec.target_type.value == "STYLE" and str(rec.target) in _styles,
+                state_delta,
+            )
         if intent.action == IntentAction.REMOVE_CONSTRAINT:
             for event in reversed(state.events):
                 if event.get("active") and any(term in str(event.get("message", "")) for term in ("不辣", "别做辣", "不吃", "不要")):
@@ -335,7 +407,9 @@ class ConversationAgentService:
         state = self._fold_dish_form_requests(state)
         query = self._effective_query(state, message)
         # 候选池 8 倍 → 6 倍：组菜只需要少量候选，池子越大排序越慢（实测省 0.3~0.5s）
+        _progress('理解需求完成')
         pool_result = self.recommender.recommend(profile, query, dish_count=max(24, state.dish_count * 6))
+        _progress('已检索 %d 道候选' % len(pool_result.get('menu') or []))
         candidate_ids = [x["recipe_id"] for x in pool_result["menu"]]
         # 兜底池：全库补齐候选。但必须先把过敏/忌口/时间不符的菜摘掉，
         # 否则兜底池会把已经过滤掉的菜又放回来（曾导致"对牛奶过敏仍上芝士菜"）。
@@ -349,7 +423,10 @@ class ConversationAgentService:
         _slot_n = max(1, int(state.dish_count or 1))
         _dish_cap = (_time_cap - (_slot_n - 1) * 3) if _time_cap else None
         _seen = set(candidate_ids)
+        _fallback_cap = 1200          # 兜底池别把 2000 道全塞进来，校验成本随池子线性上涨
         for _r in self.repository.recipes:
+            if len(candidate_ids) >= _fallback_cap:
+                break
             if _r.recipe_id in _seen:
                 continue
             if _hard_allergens and _AV.validate(_r, _hard_allergens):
@@ -363,6 +440,19 @@ class ConversationAgentService:
             # 显式时间上限、忌口及成员约束仍参与整桌校验。
             validation_state = replace(state, style_preferences=state.style_preferences - {"LOW_COMPLEXITY"})
         all_candidate_ids = candidate_ids
+        # 风格约束要真的参与选菜，而不是事后在话术里道歉：
+        # "家常菜"这类强风格先收窄候选池（池子太小再放开，避免无菜可出）。
+        _strong_styles = {x for x in state.style_preferences
+                          if x in {"HOME_STYLE", "LIGHT", "LOW_COMPLEXITY", "FAT_LOSS", "PRESENTABLE"}}
+        if _strong_styles:
+            _styled = []
+            for _rid in candidate_ids:
+                _rec = self.repository.get(_rid)
+                if _rec is not None and all(self.current_validator.supports_style(_rec, _st) for _st in _strong_styles):
+                    _styled.append(_rid)
+            if len(_styled) >= max(12, (state.dish_count or 3) * 4):
+                candidate_ids = _styled
+            all_candidate_ids = candidate_ids
         candidate_ids = self._rank_candidates(candidate_ids, intent, state, profile)
         menu_validation = self.current_validator.validate(old_menu, profile, state)
         if intent.taste_adjustments and old_menu:
@@ -370,6 +460,16 @@ class ConversationAgentService:
             if target_ids is None and (state_checkpoint.pending_clarification or {}).get("kind") == "taste_direction":
                 target_ids = self._taste_slots(state_checkpoint.pending_clarification.get("request", ""), old_menu, state)
             new_ids = self._adjust_taste(old_menu, candidate_ids, intent.taste_adjustments, validation_state, profile, target_ids)
+        elif batch_targets:
+            # 逐道替换：每换完一道就以新菜单为基准，保证"换 N 道"是 N 道不同位置
+            _cur_ids = [r.recipe_id for r in old_menu]
+            for _tid in batch_targets:
+                _nxt = self._replace_one_in_place(
+                    [self.repository.get(i) for i in _cur_ids if self.repository.get(i)],
+                    _tid, candidate_ids, intent, validation_state, profile, message)
+                if _nxt and set(_nxt) != set(_cur_ids):
+                    _cur_ids = _nxt
+            new_ids = _cur_ids
         elif single_target:
             new_ids = self._replace_one_in_place(old_menu, single_target, candidate_ids, intent, validation_state, profile, message)
             destination = re.search(r"(?:换成|换为|改成)([^，,。；;]+)", message)
@@ -390,6 +490,7 @@ class ConversationAgentService:
                     plan_from = []
             new_ids = self._plan_menu(plan_from, candidate_ids, intent, state, profile, invalid,
                                       prefer_more_reuse=bool(re.search(r"大部分|多数|尽量|最好", message)))
+        _progress('组菜完成')
         if new_ids and not old_ids and plan_nutrition_for(message, state.meal_type):
             people = diners(profile, state.people_count or int(profile.get("participant_count") or 1),
                             state.participant_contexts)
@@ -1268,11 +1369,11 @@ class ConversationAgentService:
                 "user_message": message,
                 "profile_constraints": {key: profile.get(key) for key in
                                         ("过敏食材", "特殊人群", "健康需求", "口味偏好")},
-                "recent_history": state.conversation_history[-8:],
+                "recent_history": state.conversation_history[-6:],
                 "intent": response.get("intent"),
                 "effective_constraints": response.get("effective_constraints"),
                 "current_menu": [{"name": item.get("name"),
-                                  "ingredients": list(item.get("ingredients", []))[:12],
+                                  "ingredients": list(item.get("ingredients", []))[:8],
                                   "estimated_minutes": item.get("estimated_minutes"),
                                   "matched_evidence": item.get("matched_requirements", [])}
                                  for item in response.get("current_menu", [])],
@@ -1383,6 +1484,58 @@ class ConversationAgentService:
         for key in ("kept", "removed", "added"):
             result[key] = [recipe.name for recipe in self._recipes(list(diff.get(key, [])))]
         return result
+
+    @staticmethod
+    def _parse_replace_count(message: str, menu_size: int) -> int | None:
+        """把"换三道 / 多换几道 / 换一半 / 全换"解析成具体数量"""
+        text = message or ""
+        if re.search(r"(?:全|都|整桌|全部).{0,6}换|全都?换", text):
+            return max(2, menu_size)
+        m = re.search(r"换\s*([一二两三四五六七八九十\d]+)\s*[道个样]", text)
+        if m:
+            raw = m.group(1)
+            table = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                     "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+            n = table.get(raw) or (int(raw) if raw.isdigit() else None)
+            if n:
+                return max(1, min(n, max(1, menu_size)))
+        if re.search(r"换几道|多换几道|换几样|多换几样|再换几", text):
+            return max(2, (menu_size + 1) // 2)      # "几道" 默认换一半
+        if re.search(r"换一半|一半换", text):
+            return max(2, menu_size // 2)
+        return None
+
+    @staticmethod
+    def _pick_batch_targets(menu: list, count: int) -> list[str]:
+        """批量替换时先动素菜，再动荤菜；主食和汤尽量保住"""
+        order = {"VEG_SIDE": 0, "COLD": 1, "MEAT_MAIN": 2}
+        ranked = sorted(menu, key=lambda r: order.get(getattr(getattr(r, "course", ""), "value", getattr(r, "course", "")), 3))
+        picked = []
+        for r in ranked:
+            course = getattr(getattr(r, "course", ""), "value", getattr(r, "course", ""))
+            if course in ("STAPLE", "SOUP", "RICE", "NOODLE"):
+                continue
+            picked.append(r.recipe_id)
+            if len(picked) >= count:
+                break
+        return picked
+
+    def _blocked_request(self, message: str, profile: dict[str, Any]) -> tuple[str, str] | None:
+        """用户点名的食材命中档案里的硬性过敏/忌口时，返回 (食材, 过敏组)"""
+        allergens = [str(x) for x in (profile.get("过敏食材") or []) if x]
+        if not allergens:
+            return None
+        from app.core import AllergenOntology
+        for match in re.finditer(r"(?:想吃|来点|加个|加点|要个|来个|来一份|加一份|换点)([\u4e00-\u9fa5]{1,6})", message or ""):
+            noun = (match.group(1) or "").strip()
+            if not noun or re.search(r"[的了呢吧吗啊]", noun):
+                continue
+            for allergen in allergens:
+                blocked = set(AllergenOntology.descendants.get(allergen, {allergen}))
+                blocked.add(allergen)                      # "海鲜"本身也要能命中
+                if any(term and (term in noun or noun in term) for term in blocked):
+                    return noun, allergen
+        return None
 
     def _reply_respects_menu(self, reply: str, response: dict[str, Any], user_message: str = "") -> bool:
         diff = response.get("plan_diff", {})

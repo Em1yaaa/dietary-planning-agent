@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#0d5949" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <meta
       name="description"
       content="结合健康档案、冰箱库存与真实菜谱的家庭膳食智能决策系统"
@@ -11,7 +12,17 @@
     <title>方太膳食智研</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="boot-hint" style="padding:48px 24px;font:15px/1.8 'Microsoft YaHei',sans-serif;color:#0d5949;text-align:center">
+        正在加载方太膳食智研……
+      </div>
+    </div>
+    <script nomodule>
+      // 浏览器不支持 ES module（Chrome < 61 / Safari < 10.1）时的可读提示，避免只看到空白页。
+      document.getElementById("root").innerHTML =
+        '<div style="padding:48px 24px;font:15px/1.8 \'Microsoft YaHei\',sans-serif;color:#8a4b00;text-align:center">' +
+        "当前浏览器版本过低，页面无法加载。<br>请改用新版 Chrome、Edge 或 Safari 打开，或联系管理员。</div>";
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

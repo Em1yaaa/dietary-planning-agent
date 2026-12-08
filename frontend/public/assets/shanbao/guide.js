@@ -7,6 +7,16 @@
   const canPopover = typeof guide.showPopover === 'function';
   if (!canPopover) document.body.append(guide);
 
+  // Safari < 15.4 / Chrome < 86 不认识 :focus-visible，matches() 会直接抛 DOMException。
+  // 这类浏览器不支持键盘焦点样式，退化为 false 即可。
+  function matchesFocusVisible(element) {
+    try {
+      return element.matches(':focus-visible');
+    } catch (error) {
+      return false;
+    }
+  }
+
   let anchor = null;
   let pinned = false;
   let restoringFocus = false;
@@ -60,7 +70,7 @@
   function leave() {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!pinned && !guide.contains(document.activeElement) && !hero.matches(':focus-visible')) hide();
+      if (!pinned && !guide.contains(document.activeElement) && !matchesFocusVisible(hero)) hide();
     }, 240);
   }
   for (const trigger of [hero, launcher]) {
@@ -75,7 +85,7 @@
   guide.addEventListener('pointerleave', leave);
 
   hero.addEventListener('focus', () => {
-    if (!restoringFocus && hero.matches(':focus-visible')) show(hero);
+    if (!restoringFocus && matchesFocusVisible(hero)) show(hero);
   });
   hero.addEventListener('click', event => {
     if (anchor === hero && pinned) { hide(); return; }

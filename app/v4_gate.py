@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from app.core import AllergenValidator
+from app import v4_health
 
 MEAT = ("猪", "牛", "羊", "鸡", "鸭", "鹅", "肉", "排骨", "火腿", "腊肠", "培根", "鸡翅", "鸡胸",
         "鸡腿", "五花", "里脊", "叉烧", "午餐肉", "牛腩", "羊肉", "牛肉", "猪蹄")
@@ -88,6 +89,45 @@ def _hit(item: dict, words: tuple[str, ...]) -> str | None:
     return None
 
 
+
+# ---------- 逐菜理由 ----------
+_COURSE_CN = {"MEAT_MAIN": "荤主菜", "VEG_SIDE": "素菜", "SOUP": "汤羹", "STAPLE": "主食",
+              "COLD": "凉菜", "NOODLE": "面食", "RICE": "米饭", "DUMPLING": "饺子",
+              "BUN": "面点", "PORRIDGE": "粥", "DESSERT": "甜点"}
+
+
+def _dish_reason(item: dict, query: str) -> str:
+    """给每道菜一条具体理由，而不是所有菜同一句套话。"""
+    parts: list[str] = []
+    course = _COURSE_CN.get(str(item.get("course")), "")
+    if course:
+        parts.append(course)
+    mins = item.get("estimated_minutes")
+    if mins:
+        parts.append("%s分钟" % mins)
+    tags = [t for t in (item.get("taste_tags") or []) if t]
+    if tags:
+        parts.append("、".join(tags[:2]))
+    matched = [str(x) for x in (item.get("matched_requirements") or []) if x]
+    if matched:
+        parts.append("满足" + "、".join(matched[:2]))
+    q = query or ""
+    if re.search(r"清淡|少油|不腻", q) and not any("辣" in t for t in tags):
+        parts.append("不辣清爽")
+    if re.search(r"汤", q) and str(item.get("course")) == "SOUP":
+        parts.append("正好补上你要的汤")
+    if re.search(r"快|分钟|来不及", q) and isinstance(mins, int) and mins <= 20:
+        parts.append("快手")
+    return " · ".join([p for p in parts if p])[:40]
+
+
+def _annotate(menu: list[dict], query: str) -> None:
+    for item in menu:
+        reason = _dish_reason(item, query)
+        if reason:
+            item["recommendation_reason"] = reason
+            item["why"] = reason
+
 def apply_gate(profile: dict | None, query: str, response: dict[str, Any],
                repository: Any) -> dict[str, Any]:
     menu = list(response.get("menu") or [])
@@ -133,6 +173,7 @@ def apply_gate(profile: dict | None, query: str, response: dict[str, Any],
 
     kept: list[dict] = []
     removed: list[str] = []
+    _menu_replaced = False
     for item in menu:
         why = violates(item)
         if why:
@@ -142,6 +183,42 @@ def apply_gate(profile: dict | None, query: str, response: dict[str, Any],
     if removed:
         notes.append("已按安全规则撤下：" + "、".join(removed[:3]) + ("等" if len(removed) > 3 else ""))
     menu = kept
+
+    # 成分级：痛风/高尿酸按嘌呤等级过滤（标签级规则挡不住"尿酸高上鱿鱼"）
+    if menu and v4_health.wants_gout_protection(profile, query):
+        menu, _purine_removed = v4_health.filter_menu(menu, repository, max_tier=1)
+        if _purine_removed:
+            notes.append("按嘌呤含量撤下：" + "、".join(_purine_removed[:3])
+                         + ("等" if len(_purine_removed) > 3 else ""))
+
+    # "全换成辣的/整桌都要辣"：辣必须是每道菜的属性，不能只换一两道糊弄
+    if menu and re.search(r"(?:全|都|整桌|全部).{0,8}辣|全都?要辣|整桌.{0,6}辣", query or ""):
+        want_n = len(menu)
+        spicy_kept = [x for x in menu if _is_spicy(x)]
+        dropped = [str(x.get("name")) for x in menu if x not in spicy_kept]
+        if dropped:
+            used_ids = {str(x.get("recipe_id")) for x in spicy_kept}
+            for recipe in repository.recipes:
+                if len(spicy_kept) >= want_n:
+                    break
+                if recipe.recipe_id in used_ids:
+                    continue
+                if allergens and AllergenValidator.validate(recipe, allergens):
+                    continue
+                item = {"recipe_id": recipe.recipe_id, "name": recipe.name,
+                        "estimated_minutes": recipe.estimated_cooking_time,
+                        "ingredients": [i.raw_name for i in recipe.ingredients][:12],
+                        "course": None}
+                if not _is_spicy(item):
+                    continue
+                if violates(item):
+                    continue
+                spicy_kept.append(item)
+                used_ids.add(recipe.recipe_id)
+            if spicy_kept:
+                menu = spicy_kept
+                _menu_replaced = True
+                notes.append("按你的要求整桌都换成了辣口")
 
     cap = _num_constraint(response, "MAX_TOTAL_TIME")
     if cap and menu:
@@ -180,11 +257,17 @@ def apply_gate(profile: dict | None, query: str, response: dict[str, Any],
         if len(menu) < want:
             notes.append("只凑到 %d 道（目标 %d 道），再多就要放宽条件了" % (len(menu), want))
 
+    _annotate(menu, query)
     response["menu"] = menu
     response["v4_gate"] = {"removed": removed, "notes": notes,
                            "total_minutes": _total_minutes(menu),
                            "has_soup": any(str(x.get("course")) == "SOUP" for x in menu)}
-    if notes:
+    if notes and (removed or _menu_replaced):
+        # 摘过菜：原话术里提到的菜可能已经不在了，改为按最终菜单重述，避免自相矛盾
+        present = "、".join(str(x.get("name")) for x in menu) or "（暂无）"
+        response["assistant_message"] = ("这轮按安全规则调整后，菜单是：%s。%s"
+                                         % (present, "；".join(notes)))
+    elif notes:
         msg = str(response.get("assistant_message") or "")
         response["assistant_message"] = (msg + "\n" + "；".join(notes)).strip()
     if not menu:

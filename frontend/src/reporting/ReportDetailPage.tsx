@@ -1,46 +1,121 @@
-import { useState } from "react";
-import { ArrowLeft, Clock3, Printer, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, Clock3, Download, RefreshCw } from "lucide-react";
 import { api } from "../services/api";
 import { DietTrendChart, FoodStructureChart, HealthMetricTrendChart, NutritionRadar } from "./Charts";
-import type { GroupData, PersonalData, Report } from "./types";
-import { formatDateTime, sortMeals } from "./types";
+import { downloadReportPdf } from "./downloadReportPdf";
+import { formatDateTime, reportNames, sortMeals } from "./types";
+import type { PersonalData, Report, ScoreDay } from "./types";
 
-export function ReportDetailPage({ report, onBack, onUpdated }: { report: Report; onBack: () => void; onUpdated: (report: Report) => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const isPersonal = report.report_type === "PERSONAL";
-  const personal = isPersonal ? report.snapshot_data as PersonalData : null;
-  const group = isPersonal ? null : report.snapshot_data as GroupData;
+const join = (items: string[] | undefined) => items?.filter(Boolean).join("、") || "未记录";
+
+function ScoreTrend({days}: {days:ScoreDay[]}) {
+  if(!days.length)return null;
+  const sorted=[...days].sort((left,right)=>left.date.localeCompare(right.date));
+  const first=sorted[0], last=sorted[sorted.length-1];
+  const change=last.score-first.score;
+  const height=80;
+  const low=Math.max(0,5*Math.floor((Math.min(...sorted.map(d=>d.score))-2)/5));
+  const high=Math.min(100,5*Math.ceil((Math.max(...sorted.map(d=>d.score))+2)/5));
+  const x=(i:number)=>8+i*344/Math.max(1,sorted.length-1);
+  const y=(score:number)=>8+(high-score)/Math.max(1,high-low)*(height-16);
+  return <div className="document-score"><div><span>健康得分</span><b>{last.score}<small> / 100</small></b>
+    <small>{first.date===last.date?"本期得分":change===0?"与期初持平":(change>0?"较期初上升 ":"较期初下降 ")+Math.abs(change)+" 分"}</small></div>
+    <figure><svg viewBox="0 0 360 80" preserveAspectRatio="none" role="img" aria-label={"健康得分从"+first.score+"分到"+last.score+"分"}>
+      {[8,40,72].map(k=><line key={k} x1="8" y1={k} x2="352" y2={k} stroke="#cedfd1" strokeDasharray="3 4"/>)}
+      <polyline points={sorted.map((d,i)=>[x(i),y(d.score)].join(",")).join(" ")} fill="none" stroke="#176451" strokeWidth="2.5" vectorEffect="non-scaling-stroke"/>
+      {sorted.map((d,i)=><circle key={d.date} cx={x(i)} cy={y(d.score)} r={i===sorted.length-1?3:2} fill="#176451"><title>{d.date} · {d.score} 分</title></circle>)}
+    </svg><figcaption><span>{first.date}</span><span>{last.date}</span></figcaption></figure>
+  </div>;
+}
+
+function ProfileFacts({profile}: {profile:PersonalData["profile"]}) {
+  const facts = [
+    ["年龄", profile.age == null ? null : profile.age+" 岁"],["性别",profile.sex],
+    ["身高",profile.height_cm == null ? null : profile.height_cm+" cm"],["体重",profile.weight_kg == null ? null : profile.weight_kg+" kg"],
+    ["BMI",profile.bmi],["活动强度",profile.activity_level],["健康目标",join(profile.goals)],["健康状况",join(profile.health_status)],
+    ["过敏食材",join(profile.allergies)],["饮食忌口",join(profile.dislikes)],
+    ["饮食偏好",profile.preferences?.length ? join(profile.preferences) : null],
+  ].filter(([,value])=>value!=null && value!=="");
+  return <dl className="document-facts">{facts.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+    {Object.entries(profile.reported_metrics || {}).map(([label,value])=><div key={label}><dt>档案记录 · {label}</dt><dd>{value}</dd></div>)}
+  </dl>;
+}
+
+function ConfirmedMetrics({metrics}: {metrics:PersonalData["metrics"]}) {
+  if(!metrics.length)return null;
+  const flags:Record<string,string>={HIGH:"偏高",LOW:"偏低",NORMAL:"正常"};
+  return <div className="document-metrics"><h3>已确认体检指标</h3><div className="document-table-wrap"><table>
+    <thead><tr><th>指标</th><th>记录值</th><th>参考范围</th><th>日期</th></tr></thead>
+    <tbody>{metrics.map((m,i)=><tr key={[m.metric_code,m.sample_date,i].join("-")}><th scope="row">{m.metric_name || m.metric_code}</th>
+      <td>{m.value_numeric ?? "未记录"} {m.unit || ""}{flags[m.abnormal_flag] && <small>{" · "+flags[m.abnormal_flag]}</small>}</td>
+      <td>{m.reference_text || (m.reference_low!=null || m.reference_high!=null ? (m.reference_low ?? "—")+" 至 "+(m.reference_high ?? "—") : "未记录")}</td>
+      <td>{m.sample_date || "未记录"}</td></tr>)}</tbody></table></div></div>;
+}
+
+function FocusItems({items}: {items:PersonalData["focus"]}) {
+  if(!items.length)return null;
+  return <div className="report-document-issues">{items.map(item=><div key={item.title}><b>{item.title}</b><p>{item.suggestion}</p><small>{item.basis}</small></div>)}</div>;
+}
+
+export function ReportDetailPage({report,onBack,onUpdated}: {report:Report;onBack:()=>void;onUpdated:(report:Report)=>void}) {
+  const [busy,setBusy] = useState<"download"|"generate"|null>(null);
+  const [error,setError] = useState("");
+  const inFlight = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(()=>{heading.current?.focus({preventScroll:true});},[report.report_id]);
+  const family = report.report_type==="HOUSEHOLD" ? report.snapshot_data : null;
+  const person = report.report_type!=="HOUSEHOLD" ? report.snapshot_data : null;
   const data = report.snapshot_data;
-  const title = isPersonal ? "个人健康营养报告" : "团体膳食分析报告";
-  const regenerate = async () => { setBusy(true); setError(""); try { onUpdated(await api<Report>(`/api/v1/nutrition-reports/${report.report_id}/regenerate`, { method: "POST" })); } catch (reason) { setError(reason instanceof Error ? reason.message : "重新生成失败"); } finally { setBusy(false); } };
+  const meals = sortMeals(data.meals ?? person?.current_plan?.meals ?? []);
+  async function action(kind:"download"|"generate") {
+    if(inFlight.current)return;
+    inFlight.current=true;setBusy(kind);setError("");
+    try {
+      if(kind==="download") await downloadReportPdf(report);
+      else onUpdated(await api<Report>("/api/v1/nutrition-reports/"+encodeURIComponent(report.report_id)+"/regenerate",{method:"POST"}));
+    } catch(reason){setError(reason instanceof Error ? reason.message : "报告操作失败");}
+    finally {inFlight.current=false;setBusy(null);}
+  }
   return <div className="product-page reporting-page report-document-page">
-    <div className="report-document-toolbar"><button className="report-back" onClick={onBack}><ArrowLeft size={17} /> 返回编辑</button><div><button className="report-secondary" disabled={busy} onClick={() => void regenerate()}><RefreshCw size={16} /> {busy ? "正在生成…" : "根据最新数据生成新版"}</button><button className="report-primary compact" onClick={() => window.print()}><Printer size={16} /> 打印 / 导出 PDF</button></div></div>
+    <div className="report-document-toolbar"><button className="report-back" disabled={!!busy} onClick={onBack}><ArrowLeft size={17}/>返回报告中心</button><div>
+      <button className="report-secondary" disabled={!!busy} onClick={()=>void action("generate")}><RefreshCw size={16}/>{busy==="generate"?"正在生成新版…":"生成新版"}</button>
+      <button className="report-primary compact" disabled={!!busy} onClick={()=>void action("download")}><Download size={17}/>{busy==="download"?"正在准备 PDF…":"下载 PDF"}</button>
+    </div></div>
     {error && <p className="report-inline-error" role="alert">{error}</p>}
     <article className="report-document">
-      <header className="report-document-cover"><span>方太膳食智研 · 健康营养报告</span><h1>{title}</h1><p>{personal?.profile.display_name || group?.group.name || "未命名对象"}</p><div><span><Clock3 size={15} /> 生成于 {formatDateTime(report.generated_at)}</span><span>第 {report.version} 版</span></div></header>
-      <section className="report-document-section"><div className="report-section-number">01</div><div>
-        <h2>{isPersonal ? "健康档案与目标" : "团体基本信息"}</h2>
-        {personal ? <div className="report-document-facts">
-          <p><b>对象</b>{personal.profile.display_name} · {personal.profile.relationship}</p>
-          {personal.profile.age != null && <p><b>年龄</b>{personal.profile.age} 岁</p>}
-          {personal.profile.sex && <p><b>性别</b>{personal.profile.sex}</p>}
-          {personal.profile.height_cm != null && <p><b>身高</b>{personal.profile.height_cm} cm</p>}
-          {personal.profile.weight_kg != null && <p><b>体重</b>{personal.profile.weight_kg} kg</p>}
-          <p><b>目标</b>{personal.profile.goals?.join("、") || "未记录"}</p>
-          <p><b>健康状态</b>{personal.profile.health_status?.join("、") || "未记录"}</p>
-          <p><b>过敏与忌口</b>{[...(personal.profile.allergies || []), ...(personal.profile.dislikes || [])].join("、") || "未记录"}</p>
-          {personal.profile.bmi != null && <p><b>BMI</b>{personal.profile.bmi}</p>}
-          {Object.entries(personal.profile.reported_metrics || {}).map(([key, value]) => <p key={key}><b>原始体检 · {key}</b>{value}</p>)}
-          {personal.metrics.map((item) => <p key={`${item.metric_code}-${item.sample_date || ""}`}><b>已确认 · {item.metric_name || item.metric_code}</b>{item.value_numeric ?? "数值缺失"} {item.unit || ""} · {item.abnormal_flag === "HIGH" ? "偏高" : item.abnormal_flag === "LOW" ? "偏低" : "正常"} · 参考 {item.reference_text || (item.reference_low != null || item.reference_high != null ? `${item.reference_low ?? "—"}—${item.reference_high ?? "—"}` : "未提供")} · {item.sample_date || "日期未记录"}</p>)}
-        </div> : group && <div className="report-document-facts"><p><b>团体</b>{group.group.name} · {group.group.group_type}</p><p><b>供餐规模</b>{group.group.people_count} 人</p><p><b>年龄段</b>{group.group.age_group || "未记录"}</p><p><b>特殊需求</b>{group.group.special_requirements.join("、") || "未记录"}</p><p><b>餐次</b>{group.group.meal_types.join("、")}</p><p><b>已录入周期</b>{group.period ? `${group.period.start} 至 ${group.period.end}` : "未录入"}</p></div>}
-        {personal && personal.metrics.length >= 2 && <HealthMetricTrendChart metrics={personal.metrics} />}
-      </div></section>
-      <section className="report-document-section"><div className="report-section-number">02</div><div><h2>膳食结构分析</h2><p>{data.structure.summary}</p><div className="report-document-charts"><NutritionRadar structure={data.structure} /><FoodStructureChart structure={data.structure} /></div>{group && <div className="report-document-facts"><p><b>菜品重复率</b>{(group.structure.repeat_rate * 100).toFixed(1)}%（重复出现次数 / 总出现次数）</p><p><b>烹饪方式</b>{group.structure.method_counts.map((item) => `${item.name} ${item.count} 道`).join("、") || "未识别"}</p><p><b>食材类别</b>{group.structure.ingredient_categories.map((item) => `${item.name} ${item.count} 种`).join("、") || "未识别"}</p><p><b>蛋白来源</b>{group.structure.protein_sources.map((item) => `${item.name} ${item.count} 道`).join("、") || "未识别"}</p></div>}<p className="report-data-note">{data.structure.reference || data.data_note}</p></div></section>
-      <section className="report-document-section"><div className="report-section-number">03</div><div><h2>{isPersonal ? "配餐与执行" : "食谱录入与配平"}</h2>{personal ? <><p>已保存方案 {personal.plans.length} 份；已有执行记录 {personal.execution_summary.recorded} 餐，其中完成 {personal.execution_summary.completed} 餐、调整 {personal.execution_summary.adjusted} 餐、未执行 {personal.execution_summary.skipped} 餐。</p>{personal.current_plan ? <div className="report-document-meals">{sortMeals(personal.current_plan.meals || []).map((meal) => <div key={meal.id}><b>{meal.date} · {meal.meal_type}</b><span>{meal.menu?.map((item: any) => item.name).join("、") || `${meal.recipe_ids.length} 道菜`}</span></div>)}</div> : <p>该对象尚未关联膳食方案，因此不生成配餐结论。</p>}</> : group && <><p>共录入 {group.structure.meal_count} 餐、{group.structure.dish_count} 道菜。团体人数仅用于描述供餐规模，不参与营养摄入量推算。</p><div className="report-document-meals">{sortMeals(group.meals).map((meal) => <div key={meal.id}><b>{meal.date} · {meal.meal_type}</b><span>{meal.structure?.recipes.map((item) => item.name).join("、") || "菜谱待识别"}</span></div>)}</div></>}</div></section>
-      <section className="report-document-section"><div className="report-section-number">04</div><div><h2>需关注的结构问题</h2>{data.structure.issues.length ? <div className="report-document-issues">{data.structure.issues.map((item) => <div key={item.title}><b>{item.title}</b><p>{item.evidence}</p><small>{item.suggestion}</small></div>)}</div> : <p>{data.structure.meal_count ? "已分析餐次未发现食物结构缺口或菜品重复；不等于完成医学营养评估。" : "无可分析餐次，暂不作结构判断。"}</p>}{personal?.focus.length ? <div className="report-document-issues">{personal.focus.map((item) => <div key={item.title}><b>{item.title}</b><p>{item.suggestion}</p><small>规则依据：{item.basis}</small></div>)}</div> : null}</div></section>
-      <section className="report-document-section"><div className="report-section-number">05</div><div><h2>每日安排趋势</h2><DietTrendChart structure={data.structure} /></div></section>
-      <footer className="report-document-footer"><b>数据口径与边界</b><p>{data.data_note}</p><p>本报告是生成时的数据快照；后续修改计划或档案不会改写这一版本。需要更新时，请生成新版。</p><small>来源版本：{report.source_version} · 报告编号：{report.report_id}</small></footer>
+      <header className="report-document-cover"><span>方太膳食智研</span><h1 ref={heading} tabIndex={-1}>{reportNames[report.report_type]}</h1>
+        <p>{family?.household.name || person?.profile.display_name || report.subject_name}{person?.profile.relationship && " · "+person.profile.relationship}</p>
+        <div><span><Clock3 size={15}/>{formatDateTime(report.generated_at)}</span><span>第 {report.version} 版</span></div></header>
+      <section className="document-block"><h2>{family?"家庭健康概况":"身体与健康档案"}</h2>
+        {data.score_history && <ScoreTrend days={data.score_history}/>}
+        {family && <><dl className="document-facts"><div><dt>家庭成员</dt><dd>{family.members.length} 位</dd></div><div><dt>家庭共餐</dt><dd>{data.structure.meal_count} 餐</dd></div>
+          <div><dt>需关注的体检指标</dt><dd>{family.attention_count} 项</dd></div><div><dt>成员健康目标</dt><dd>{join(family.goals)}</dd></div>
+          <div><dt>家庭过敏食材</dt><dd>{join(family.allergies)}</dd></div></dl>
+          {family.members.length>0 && <h3>成员身体与饮食档案</h3>}
+          <div className="document-roster">{family.members.map(member=><details key={member.id}><summary><b>{member.profile.display_name}</b>
+            <span>{member.profile.relationship}{member.profile.age!=null && " · "+member.profile.age+" 岁"}</span>
+            {member.score_history?.length ? <small>健康分 {member.score_history.at(-1)?.score}</small> : null}</summary>
+            <ProfileFacts profile={member.profile}/><ConfirmedMetrics metrics={member.metrics}/><FocusItems items={member.focus}/>
+          </details>)}</div>
+        </>}
+        {person && <><ProfileFacts profile={person.profile}/><ConfirmedMetrics metrics={person.metrics}/>
+          {person.metrics.some((m,i)=>m.value_numeric!=null && m.sample_date && person.metrics.slice(0,i).some(other=>other.metric_code===m.metric_code && other.value_numeric!=null && other.sample_date)) &&
+            <HealthMetricTrendChart metrics={person.metrics}/>}
+          <FocusItems items={person.focus}/></>}
+      </section>
+      <section className="document-block"><h2>膳食结构</h2><p>{data.structure.summary}</p>
+        {data.structure.meal_count>0 && <><div className="report-document-charts"><NutritionRadar structure={data.structure}/><FoodStructureChart structure={data.structure}/></div>
+          <p className="report-data-note">{data.structure.reference}</p></>}
+        {data.structure.issues.length>0 && <div className="report-document-issues">{data.structure.issues.map(item=><div key={item.title}><b>{item.title}</b><p>{item.evidence}</p><small>{item.suggestion}</small></div>)}</div>}
+      </section>
+      <section className="document-block"><h2>{report.report_type==="PERSONAL"?"配餐与执行记录":report.report_type==="MEMBER"?"成员参与的共餐":"家庭共餐记录"}</h2>
+        {report.report_type==="PERSONAL" && person && <p>已保存 {person.plans.length} 份方案，记录 {person.execution_summary.recorded} 餐执行情况。其中完成 {person.execution_summary.completed} 餐、调整 {person.execution_summary.adjusted} 餐、未执行 {person.execution_summary.skipped} 餐。</p>}
+        {meals.length>0 ? <div className="report-document-meals">{meals.map(meal=><div key={meal.id}><b>{meal.date} · {meal.meal_type}</b>
+          <span>{meal.menu?.map(d=>d.name).join("、") || meal.structure?.recipes.map(d=>d.name).join("、") || meal.recipe_ids.length+" 道菜"}</span></div>)}</div>
+          : <p>当前报告范围还没有餐次记录。</p>}
+        {data.structure.daily_trend?.length>1 && <DietTrendChart structure={data.structure}/>}
+      </section>
+      <footer className="report-document-footer"><b>报告数据来源</b><p>{data.data_note}</p><small>报告编号 {report.report_id} · 数据版本 {report.source_version}</small></footer>
     </article>
   </div>;
 }

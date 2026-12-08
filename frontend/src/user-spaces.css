@@ -1,0 +1,226 @@
+.space-tabs {display:flex;flex-wrap:wrap;gap:6px;width:fit-content;padding:5px;margin-bottom:22px;border:1px solid var(--line);border-radius:16px;background:#f8f5ed}
+.space-tabs button,.remove-device {display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;background:transparent;color:#45554b;font:inherit;cursor:pointer}
+.space-tabs button {min-height:40px;padding:0 22px;border-radius:11px;font-size:15px;font-weight:650}
+.space-tabs button.active {background:#165c4c;color:white}
+.family-score-tools,.stock-summary,.appliance-card footer {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.family-score-tools h2 {margin:0 auto 0 0;font-size:23px}
+.family-score-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:14px}
+.member-score {text-align:left;display:flex;flex-direction:column;min-width:0;padding:20px;color:var(--ink);cursor:pointer;transition:border-color .15s}
+.member-score.active,.member-score:hover {border-color:var(--member-color)}
+.score-identity {display:flex;align-items:center;gap:10px;align-self:stretch}
+.score-identity b,.score-identity small {display:block;overflow-wrap:anywhere}
+.score-identity b {font-size:17px}.score-identity small,.score-dates,.score-number>span {color:#5b665e;font-size:13px}
+.score-avatar {display:grid;place-items:center;flex-shrink:0;width:40px;height:40px;border-radius:13px;font-size:25px;background:color-mix(in srgb,var(--member-color) 9%,white)}
+.score-identity>svg {margin-left:auto;width:17px;color:var(--member-color);flex-shrink:0}
+.score-number {display:flex;align-items:baseline;gap:8px;margin-top:16px}
+.score-number strong {font-size:40px;color:var(--member-color);line-height:1.2;font-variant-numeric:tabular-nums}
+.score-delta {font-size:13px;color:var(--member-color)}
+.member-score>svg {width:100%;height:64px;margin-top:7px}
+.score-dates {display:flex;justify-content:space-between;width:100%;font-size:12px}
+.score-goals {margin-top:13px;padding-top:10px;border-top:1px solid var(--line);width:100%;font-size:13px;color:#405c4c}
+.family-health-page .add-member-card {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));align-items:end;gap:12px;padding:20px}
+.family-health-page .add-member-card>b {grid-column:1/-1}
+.member-health-detail {scroll-margin-top:90px}
+.member-breakdown h3 {font-size:19px;margin:16px 0 4px}.member-breakdown strong {color:var(--jade);margin-left:8px}
+.member-breakdown p {font-size:14px;color:var(--muted);margin:4px 0 12px}
+.member-breakdown dl {display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:7px;margin:0 0 18px}
+.member-breakdown dl div {background:#edf3ec;border-radius:12px;padding:12px}
+.member-breakdown dt {font-size:13px;color:#536156}.member-breakdown dd {margin:4px 0 0;font-size:22px;font-weight:700;color:#195742}.member-breakdown dd small {font-weight:400;font-size:12px}
+.member-profile-line {display:flex;flex-wrap:wrap;gap:12px;margin:0 0 14px;font-size:14px;color:#4c6153}
+.family-hero .family-overview {width:auto;min-width:200px}.family-hero .family-overview small {font-size:12px;color:#e1e9de}
+.pantry-create {display:flex;align-items:end;gap:12px;padding:16px;flex-wrap:wrap}
+.pantry-create label {display:grid;gap:5px;font-size:14px}.pantry-create input {min-height:42px;border:1px solid var(--line);border-radius:10px;padding:0 12px}
+.stock-summary {justify-content:space-between;margin:8px 0 15px;color:#4b5c50;font-size:14px}
+.appliance-card footer {justify-content:space-between}.remove-device {color:#934d3e;padding:7px 11px;border:1px solid var(--line);border-radius:9px;font-size:13px}.remove-device svg {width:16px;height:16px}
+button.recent-plan {width:100%;text-align:left;background:transparent;color:inherit;border:0;border-top:1px solid var(--line)}
+.plan-actions {display:flex;gap:8px;flex-wrap:wrap}.plan-actions button {display:inline-flex;align-items:center;gap:7px}.plan-actions svg {width:16px}
+.product-page button:disabled {cursor:default;opacity:.58}
+@media(max-width:840px) {
+  .user-workspace .sidebar {height:68px;padding:5px 8px;overflow:hidden}
+  .user-workspace .sidebar .account-foot {display:none}
+  .user-workspace .nav-list {display:flex;height:100%;gap:3px;align-items:stretch;padding:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+  .user-workspace .nav-item {display:flex;flex:0 0 auto;min-width:60px;width:auto;min-height:0;padding:3px 6px;flex-direction:column;gap:4px}
+  .user-workspace .nav-item span {display:block;font-size:11px;line-height:1.2}
+  .user-workspace .nav-item.active::before {display:none}
+}
+@media(max-width:580px) {
+  .family-hero .family-overview {display:grid;justify-self:stretch;min-height:0;padding:12px;min-width:0;border-radius:16px}
+  .family-hero .family-overview b {font-size:32px}.family-score-tools {gap:8px}.family-score-tools h2 {width:100%}
+  .family-score-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:8px}
+  .member-score {padding:12px}.score-avatar {width:30px;height:30px;font-size:20px}.score-identity {gap:5px}
+  .space-tabs button {padding:0 15px}.shopping-sheet {min-width:0}
+}
+
+.user-load-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.login-card label > span,
+.user-workspace .product-page :is(.card-title p, label > span, .medical-notice, .medical-notice span, dt,
+  .appliance-form small, .appliance-card small, .appliance-card p, .appliance-card footer, .appliance-card em,
+  .fridge-item small, .saved-plan-open small, .recent-plan small, .shopping-item small,
+  .shopping-index-main small, .shopping-quantity, .mini-recipe-row small, .meal-name span,
+  .meal-name button, .conversation-history small, .conversation-history > p, .conversation-history article > span,
+  .password-card p, .day-plan > header p, .health-detail-columns p, .report-upload small, .diet-guidance small) {
+  font-size: 13px;
+}
+.user-workspace .health-summary dt,
+.user-workspace .profile-detail-card dt { color: #526055; }
+.user-workspace .recent-plans .card-title button,
+.user-workspace .restart-family-chat {
+  min-height: 40px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+.user-workspace .recent-plan > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.user-workspace .recent-plan > svg { flex-shrink: 0; }
+.user-workspace .product-page :is(.fridge-item h3, .appliance-card h2, .shopping-sheet h2, .shopping-item b, .saved-plan-open b, .profile-detail-card dd) {
+  overflow-wrap: anywhere;
+}
+.user-workspace .appliance-card { grid-template-columns: auto minmax(0, 1fr) auto; }
+.family-health-page .add-member-card label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  font-size: 13px;
+  color: #4e5d52;
+}
+.family-health-page .add-member-card .member-relationship-age { grid-column: auto; }
+.family-health-page .add-member-card button { justify-self: end; min-width: min(170px, 100%); }
+.family-health-page .report-upload { position: relative; cursor: pointer; }
+.family-health-page .report-upload input {
+  display: block;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.family-health-page .report-upload:focus-within { outline: 2px solid var(--jade); outline-offset: 3px; }
+.user-workspace .shopping-item.checked { opacity: 1; }
+.user-workspace .shopping-item.checked > span { color: #586559; }
+.user-workspace .shopping-item.checked .check-box:disabled { opacity: .8; }
+
+body:has(dialog.recipe-modal-backdrop[open]) { overflow: hidden; }
+dialog.recipe-modal-backdrop {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: inherit;
+}
+dialog.recipe-modal-backdrop:not([open]) { display: none; }
+.recipe-modal { overscroll-behavior: contain; }
+.recipe-modal .user-load-error { margin: 54px 18px 18px; }
+.recipe-modal :is(.recipe-detail-cover > div > span, .recipe-detail-cover b, .recipe-detail-actions > span,
+  .ingredient-checks span, .recipe-appliance-fit small, .recipe-appliance-fit em, .recipe-source) { font-size: 13px; }
+.recipe-modal .recipe-detail-cover p { color: #e4e8df; }
+.recipe-modal .recipe-source { overflow-wrap: anywhere; }
+.recipe-modal .recipe-source svg { flex-shrink: 0; }
+.recipe-modal .recipe-detail-actions { flex-wrap: wrap; gap: 10px; }
+.recipe-modal .recipe-detail-actions button { min-height: 44px; }
+.recipe-modal .recipe-steps li > span:only-child { grid-column: 1 / -1; }
+.recipe-modal .recipe-detail-cover h1,
+.recipe-appliance-fit b { overflow-wrap: anywhere; }
+@media (max-width: 580px) {
+  .login-screen { min-height: 100svh; padding: 78px 16px 28px; }
+  .login-card { padding: 28px 22px; }
+  .family-health-page .add-member-card button { justify-self: stretch; }
+  .user-workspace .shopping-item { padding: 10px 0; gap: 5px 8px; }
+  .user-workspace .shopping-item > button:last-child { grid-area: 1 / 3 / 3 / 4; }
+  .user-workspace .shopping-item .shopping-quantity { width: 100%; max-width: 14rem; }
+  .recipe-modal { height: 100dvh; max-height: 100dvh; }
+  .recipe-modal .recipe-detail-cover > img { height: clamp(170px, 27dvh, 235px); min-height: 0; }
+  .recipe-modal .recipe-detail-cover > div { padding: 20px; }
+  .recipe-modal .recipe-detail-cover h1 { margin-block: 8px; font-size: 29px; }
+  .recipe-modal .recipe-detail-cover p { margin: 0; }
+  .recipe-modal .recipe-detail-actions { align-items: flex-start; flex-direction: column; }
+  .recipe-modal .recipe-detail-actions button { padding-inline: 11px; }
+  .recipe-modal .recipe-appliance-fit article { grid-template-columns: auto minmax(0, 1fr); }
+  .recipe-modal .recipe-appliance-fit em { grid-column: 2; justify-self: start; }
+}
+.home-shortcuts.quick-plan-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.home-shortcuts > button {
+  --tile-ink: #18604e;
+  --tile-tint: #e3f0e9;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: auto 1fr;
+  align-content: start;
+  gap: 14px 12px;
+  min-width: 0;
+  padding: clamp(16px, 1.5vw, 23px);
+  background: linear-gradient(125deg, #fffefb 38%, #faf8f2);
+  border: 1px solid #e2ded2;
+  box-shadow: 0 4px 14px rgba(61, 47, 30, .045);
+}
+.home-shortcuts .shortcut-amber { --tile-ink: #896024; --tile-tint: #f6ecd7; }
+.home-shortcuts .shortcut-sage { --tile-ink: #48613c; --tile-tint: #eaf0df; }
+.home-shortcuts .shortcut-slate { --tile-ink: #47647a; --tile-tint: #e8eef2; }
+.home-shortcuts .shortcut-icon {
+  display: grid;
+  place-items: center;
+  width: 41px;
+  height: 41px;
+  border-radius: 13px;
+  color: var(--tile-ink);
+  background: var(--tile-tint);
+}
+.home-shortcuts .shortcut-icon svg { color: inherit; width: 22px; height: 22px; }
+.home-shortcuts .shortcut-arrow { width: 17px; height: 17px; color: #718477; align-self: center; }
+.home-shortcuts .shortcut-copy { grid-column: 1 / -1; }
+.home-shortcuts .shortcut-copy b { margin: 0 0 5px; font-size: 17px; line-height: 1.45; }
+.home-shortcuts .shortcut-copy small { color: #605e54; font-size: 14px; line-height: 1.55; }
+.home-shortcuts > button:focus-visible { outline: 2px solid var(--tile-ink); outline-offset: 3px; }
+.home-shortcuts > button:hover { border-color: var(--tile-ink); transform: translateY(-2px); }
+.plan-builder.meal-plan-form {
+  grid-template-columns: minmax(146px, .85fr) minmax(168px, 1fr) minmax(230px, 2.7fr) auto;
+  align-items: end;
+  padding: clamp(16px, 1.65vw, 24px);
+}
+.meal-plan-form label { min-width: 0; }
+.meal-plan-form label > span:first-child { color: #55594f; font-size: 14px; font-weight: 600; }
+.meal-plan-form :is(input,select) { box-sizing: border-box; min-width: 0; width: 100%; height: 48px; font: inherit; font-size: 15px; }
+.meal-plan-form .plan-select-wrap { display: block; position: relative; }
+.meal-plan-form select {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 0 38px 0 14px;
+  color: var(--ink);
+  background: white;
+}
+.meal-plan-form .plan-select-wrap svg { position: absolute; right: 13px; top: 15px; width: 18px; height: 18px; color: var(--jade); pointer-events: none; }
+.meal-plan-form select:focus-visible { outline: 2px solid var(--jade); outline-offset: 2px; }
+.meal-plan-form > button { white-space: nowrap; grid-column: auto; }
+@media (max-width: 1120px) {
+  .home-shortcuts.quick-plan-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plan-builder.meal-plan-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .meal-plan-form > button { justify-self: start; }
+}
+@media (max-width: 660px) {
+  .home-shortcuts.quick-plan-grid { gap: 10px; }
+  .home-shortcuts > button { padding: 15px; gap: 10px; border-radius: 16px; }
+  .home-shortcuts .shortcut-copy b { font-size: 16px; }
+  .meal-plan-form .plan-query, .meal-plan-form > button { grid-column: 1 / -1; }
+  .meal-plan-form > button { justify-self: stretch; }
+}
+@media (max-width: 380px) {
+  .plan-builder.meal-plan-form, .home-shortcuts.quick-plan-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-shortcuts > button, .home-shortcuts > button:hover { transition: none; transform: none; }
+}

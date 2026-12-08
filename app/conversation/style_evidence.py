@@ -115,7 +115,21 @@ def dish_style_evidence(recipe: Recipe, style: str, *, mild: bool = True) -> str
                             for i in recipe.ingredients)), "")
     tags = {tag for values in recipe.tags.values() for tag in values}
     if style == "HOME_STYLE":
-        return "家常" if "家常" in name or tags.intersection({"家常", "家常菜"}) else ""
+        # 旧规则只认名字里带"家常"两个字，全库只有 11 道满足——等于把"家常菜"变成不可能。
+        # 改成正向判定：家常做法 + 非宴席 + 非精致食材 + 时间可控。
+        if "家常" in name or tags.intersection({"家常", "家常菜"}):
+            return "家常"
+        if any(term in name for term in ("鲍", "海参", "鱼翅", "燕窝", "松露", "鹅肝", "和牛",
+                                          "鱼子酱", "龙虾", "帝王蟹", "佛跳墙", "花胶", "瑶柱",
+                                          "干贝", "牛排", "法式", "意式", "西式", "意面", "焗")):
+            return ""
+        if tags.intersection({"宴客", "宴请", "家宴"}) or any(t in name for t in ("宴客", "家宴", "宴请")):
+            return ""
+        method = next((m for m in ("炒", "炖", "蒸", "烧", "焖", "煮", "煎", "凉拌", "拌", "汆", "白灼")
+                       if m in name), "")
+        if method and int(getattr(recipe, "estimated_cooking_time", 0) or 0) <= 90:
+            return method + "(家常做法)"
+        return ""
     if style in {"LIGHT", "LIGHT_FRESH", "SUMMER_FRIENDLY", "FAT_LOSS"}:
         if not mild or any(term in name for term in (*HEAVY_FORMS, "炸", "腊肉", "火腿", "咸蛋黄", "红烧")):
             return ""

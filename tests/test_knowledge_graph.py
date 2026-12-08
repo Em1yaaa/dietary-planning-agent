@@ -33,11 +33,11 @@ class FakeDriver:
         database_: str,
     ) -> FakeResult:
         self.calls.append((query, parameters_, database_))
-        if "RETURN nodes, relationships, recipes" in query:
+        if "AS nodes, relationships, recipes" in query:
             return FakeResult([{
                 "nodes": 4521, "relationships": 13200, "recipes": 2000, "users": 50,
             }])
-        if "RETURN properties(recipe) AS recipe" in query:
+        if "AS recipe, ingredientNames" in query:
             return FakeResult([{
                 "recipe": {
                     "id": "recipe-1", "name": "番茄炒蛋", "minutes": 15,
@@ -50,7 +50,13 @@ class FakeDriver:
                 "recipeId": "recipe-1",
                 "relationshipType": "USES",
                 "targetLabel": "FotileIngredient",
-                "target": {"key": "dataset|ingredient|番茄", "name": "番茄", "dataset": "dataset"},
+                "target": {"key": "dataset|ingredient|番茄", "name": "番茄",
+                           "dataset": "dataset", "private_note": "private"},
+            }, {
+                "recipeId": "recipe-1",
+                "relationshipType": "USES",
+                "targetLabel": "FotileUser",
+                "target": {"key": "private", "name": "private"},
             }])
         if "RETURN properties(profile) AS profile" in query:
             return FakeResult([{
@@ -90,6 +96,7 @@ def test_unconfigured_status_does_not_attempt_a_connection() -> None:
 
     assert status["configured"] is False
     assert status["connected"] is False
+    assert "users" not in status
     assert "NEO4J_URI" in status["message"]
 
 
@@ -132,6 +139,9 @@ def test_graph_query_returns_typed_nodes_and_relationships() -> None:
     assert graph["nodes"][0]["type"] == "recipe"
     assert graph["nodes"][0]["label"] == "番茄炒蛋"
     assert graph["nodes"][1]["type"] == "ingredient"
+    assert len(graph["nodes"]) == 2
+    assert graph["nodes"][1]["properties"] == {"name": "番茄"}
+    assert "users" not in graph["summary"]
     assert graph["edges"] == [{
         "id": "edge:0:recipe-1:dataset|ingredient|番茄",
         "source": "recipe:recipe-1",
@@ -140,9 +150,13 @@ def test_graph_query_returns_typed_nodes_and_relationships() -> None:
         "label": "使用食材",
     }]
     query_call = next(parameters for query, parameters, _ in driver.calls
-                      if "RETURN properties(recipe) AS recipe" in query)
+                      if "AS recipe, ingredientNames" in query)
     assert query_call["query"] == "番茄"
     assert query_call["recipeLimit"] == 12
+    for query, parameters, _ in driver.calls:
+        assert "FotileUser" not in parameters["targets"].values()
+        assert "FotileHealthMetric" not in parameters["targets"].values()
+        assert "[$targets[type(relationship)]]" in query
 
 
 def test_relation_budget_is_shared_fairly_across_recipes() -> None:
@@ -155,6 +169,9 @@ def test_relation_budget_is_shared_fairly_across_recipes() -> None:
         {"recipeId": "r3", "relationshipType": "USES", "target": {"name": "白菜"}},
     ]
 
+    labels = {"USES": "FotileIngredient", "TAGGED_AS": "FotileTag", "FROM_SOURCE": "FotileSource"}
+    for record in records:
+        record["targetLabel"] = labels[record["relationshipType"]]
     selected = Neo4jKnowledgeGraph._fair_relation_records(records, ["r1", "r2", "r3"], 2)
 
     # The effective budget is never smaller than the visible recipe count.
@@ -208,29 +225,14 @@ def test_knowledge_graph_api_contract(monkeypatch) -> None:
         configured = True
 
         @staticmethod
-        def status() -> dict[str, Any]:
+        def status(local: dict[str, int] | None = None) -> dict[str, Any]:
+            assert local == {"recipes": 2000}
             return {"configured": True, "connected": True, "recipes": 2000}
 
         @staticmethod
         def graph(query: str, recipe_limit: int, edge_limit: int) -> dict[str, Any]:
             assert (query, recipe_limit, edge_limit) == ("测试", 10, 50)
             return payload
-
-        @staticmethod
-        def profile_graph(query: str, profile_limit: int, edge_limit: int) -> dict[str, Any]:
-            assert (query, profile_limit, edge_limit) == ("高血压", 8, 60)
-            return {
-                "nodes": [{
-                    "id": "profile:3", "label": "用户 3", "type": "profile", "properties": {},
-                }],
-                "edges": [],
-                "summary": {"users": 50},
-                "query": query,
-            }
-
-        @staticmethod
-        def sync() -> dict[str, Any]:
-            return {"status": "synced", "source_recipes": 2000}
 
     monkeypatch.setattr(api_module, "knowledge_graph", StubGraph())
     client = TestClient(api_module.app)
@@ -246,6 +248,5 @@ def test_knowledge_graph_api_contract(monkeypatch) -> None:
         "/api/v1/knowledge-graph/profiles",
         params={"query": "高血压", "profile_limit": 8, "edge_limit": 60},
     )
-    assert profile_response.status_code == 200
-    assert profile_response.json()["nodes"][0]["type"] == "profile"
-    assert client.post("/api/v1/knowledge-graph/sync").json()["source_recipes"] == 2000
+    assert profile_response.status_code == 404
+    assert client.post("/api/v1/knowledge-graph/sync").status_code == 404

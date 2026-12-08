@@ -1,9 +1,9 @@
+import "./polyfills";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Bell,
   BookOpen,
-  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -15,15 +15,16 @@ import {
   HeartPulse,
   Home,
   LayoutDashboard,
+  LayoutGrid,
   List,
   LogOut,
   MessageSquare,
+  MessageSquarePlus,
   Network,
   Refrigerator,
   SearchCheck,
   Shield,
   ShoppingBasket,
-  Upload,
   RefreshCw,
   RotateCcw,
   Search,
@@ -40,13 +41,12 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { createRoot } from "react-dom/client";
-import { createPortal } from "react-dom";
 import {
   AdminDashboardPage,
   AdminHealthRulesPage,
-  AdminImportsPage,
   AdminLogsPage,
   AdminRecipesPage,
+  AdminScenariosPage,
   AdminUsersPage,
   FavoritesPage,
   FamilyHealthPage,
@@ -55,6 +55,7 @@ import {
   LoginScreen,
   MyProfilePage,
   PlanPage,
+  PlanDetailPage,
   RecipeDetailModal,
   SavedPlansPage,
   ShoppingPage,
@@ -62,20 +63,29 @@ import {
 } from "./components/ProductPages";
 import {
   Account,
+  API_BASE,
   api,
-  clearSession,
   getSession,
+  planningTurn,
   logout,
   Session,
 } from "./services/api";
 import "./style.css";
 import "./reporting.css";
+import "./user-spaces.css";
+import "./workspace.css";
+import "./evaluation.css";
+import "./scheme-a.css";
 import { createId } from "./utils/id";
+import { useSchemeAMotion } from "./utils/schemeAMotion";
+import { DishRequirements } from "./components/DishRequirements";
+import { MealIntake } from "./components/MealIntake";
+import { ModelSourceSwitch } from "./components/ModelSourceSwitch";
 
 const HealthOverviewPage = lazy(() => import("./reporting/HealthOverviewPage").then((module) => ({ default: module.HealthOverviewPage })));
 const NutritionReportPage = lazy(() => import("./reporting/ReportWorkspace").then((module) => ({ default: module.NutritionReportPage })));
 
-const PAGE_SIZE = 12;
+const RECIPE_PAGE_SIZE = 20;
 type Tab =
   | "首页"
   | "登录"
@@ -83,7 +93,6 @@ type Tab =
   | "健康概览"
   | "智能总览"
   | "单人规划"
-  | "多人宴请"
   | "家庭健康"
   | "家庭食材"
   | "我的厨房"
@@ -97,11 +106,27 @@ type Tab =
   | "仪表盘"
   | "健康规则"
   | "用户管理"
-  | "用户档案"
   | "菜谱管理"
-  | "数据导入"
   | "系统日志"
+  | "场景设置"
   | "评测中心";
+
+/** 只改界面显示名，内部 Tab 键与路由保持不变，避免影响历史会话与深链。 */
+const TAB_LABELS: Partial<Record<Tab, string>> = {
+  "单人规划": "一餐规划",
+  "菜谱库": "菜谱知识库",
+};
+
+const labelOf = (name: string): string => (TAB_LABELS as Record<string, string>)[name] || name;
+
+/** 单人规划页固定的四条快捷输入（可按需改动，顺序即展示顺序）。 */
+const SINGLE_PLANNER_PROMPTS = [
+  "今天想吃得清淡一点。",
+  "周末想请几个人来家里吃饭，你帮我设计一桌菜。",
+  "大概六个人，稍微正式点，但别整得太难做。",
+  "退回上一版。",
+];
+
 type User = {
   id: number;
   性别: string;
@@ -191,8 +216,8 @@ const observedScore = (data: any): number | null => {
     toPercent(data.recipe_authenticity_rate),
     toPercent(data.competition?.official_dialog_pass_rate),
     toPercent(data.competition?.extended_dialog_pass_rate),
-    toPercent(data.multi_user?.user_coverage),
-    toPercent(data.multi_user?.taste_diversity),
+    toPercent(data.household?.user_coverage),
+    toPercent(data.household?.taste_diversity),
     toPercent(data.conversation?.constraint_retention_rate),
     toPercent(data.conversation?.minimal_change_score),
     toPercent(data.conversation?.conflict_detection_rate),
@@ -314,35 +339,108 @@ function Ambient() {
   return <canvas ref={ref} id="ambient" aria-hidden="true" />;
 }
 
+const spaces = [
+  { root:"膳食计划", tabs:[{name:"膳食计划",label:"生成计划",path:"plans/new"},{name:"我的方案",label:"我的方案",path:"plans/saved"}] },
+  { root:"家庭食材", tabs:[{name:"家庭食材",label:"冰箱库存",path:"pantry/stock"},{name:"购物清单",label:"购物清单",path:"pantry/shopping"}] },
+  { root:"菜谱库", tabs:[{name:"菜谱库",label:"菜谱知识库",path:"recipes/all"},{name:"我的收藏",label:"我的收藏",path:"recipes/favorites"}] },
+] as const;
+const userRoutes = [
+  ...spaces.flatMap(space => [...space.tabs] as {name:Tab;label:string;path:string}[]),
+  {name:"营养报告" as Tab, path:"reports/nutrition"}, {name:"家庭健康" as Tab, path:"family/health"}, {name:"我的厨房" as Tab, path:"kitchen/equipment"},
+  {name:"我的首页",path:"home/overview"}, {name:"健康概览",path:"health/overview"},
+  {name:"单人规划",path:"plans/personal"}, {name:"个人档案",path:"account/profile"},
+] satisfies {name: Tab; path: string}[];
+const adminRoutes: {name: Tab; path: string}[] = [
+  {name:"仪表盘",path:"admin/dashboard"}, {name:"健康规则",path:"admin/rules"},
+  {name:"场景设置",path:"admin/scenarios"}, {name:"用户管理",path:"admin/users"},
+  {name:"菜谱管理",path:"admin/recipes"},
+  {name:"菜谱库",path:"admin/library"},
+  {name:"系统日志",path:"admin/logs"},
+  {name:"评测中心",path:"admin/evaluation"},
+];
+function readSpace(role?: Account["role"]): {tab:Tab; id:string} | null {
+  const [section,view,id="",...extra]=window.location.hash.slice(1).split("/");
+  const routes=role==="ADMIN" ? adminRoutes : role==="USER" ? userRoutes : [...userRoutes,...adminRoutes];
+  const route=routes.find(item=>item.path===section+"/"+view);
+  if(!route || extra.length || (id && !["我的方案","购物清单"].includes(route.name)) || !/^[\w-]*$/.test(id))return null;
+  return {tab:route.name,id};
+}
+
 function App() {
-  const [tab, setTab] = useState<Tab>("首页"),
+  const [tab, setTab] = useState<Tab>(()=>{
+    const user=getSession()?.user;
+    if (new URLSearchParams(location.search).get("view") === "dashboard")
+      return user ? (user.role === "ADMIN" ? "仪表盘" : "我的首页") : "登录";
+    return user ? readSpace(user.role)?.tab || "首页" : readSpace() ? "登录" : "首页";
+  }),
+    [entryId,setEntryId]=useState(()=>readSpace()?.id || ""),
+    [favoriteRevision,setFavoriteRevision]=useState(0),
     [users, setUsers] = useState<User[]>([]),
     [stats, setStats] = useState<any>({});
   const [session, setSession] = useState<Session | null>(getSession),
     account: Account | null = session?.user ?? null;
-  const [singleOut, setSingleOut] = useState<any>(),
-    [groupOut, setGroupOut] = useState<any>();
-  const [singleQuery, setSingleQuery] = useState("今晚想吃清淡一点的家常饭"),
-    [groupQuery, setGroupQuery] = useState(
-      "六人家常宴请，45分钟内，一个人不吃辣，主菜想吃鱼，食材尽量共用",
-    );
-  const [singleSelected, setSingleSelected] = useState<string[]>(["1"]),
-    [participantCount, setParticipantCount] = useState(6);
+  const [singleOut, setSingleOut] = useState<any>();
+  const [singleQuery, setSingleQuery] = useState("今晚想吃清淡一点的家常饭");
+  // 话术详略：默认简洁（快、好读）；localStorage 记住选择
+  const [briefMode, setBriefMode] = useState(() => localStorage.getItem("diet-brief") !== "0");
+  // 轻量处理步骤：等待时一行行滚动，出结果后折叠
+  const [streamSteps, setStreamSteps] = useState<string[]>([]);
+  const [stepsOpen, setStepsOpen] = useState(false);
+  // 菜单先于正文出现：meta 事件到达时就把菜品铺出来
+  const [streamMenu, setStreamMenu] = useState<any[] | null>(null);
+  useEffect(() => { localStorage.setItem("diet-brief", briefMode ? "1" : "0"); }, [briefMode]);
+  const [singleSelected, setSingleSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(""),
     [error, setError] = useState(""),
     [toast, setToast] = useState("");
   const [recipes, setRecipes] = useState<any[]>([]),
     [recipeTotal, setRecipeTotal] = useState(0),
     [recipeQuery, setRecipeQuery] = useState(""),
-    [recipePage, setRecipePage] = useState(1);
-  const [evaluation, setEvaluation] = useState<any>(),
-    [singleConversationId, setSingleConversationId] = useState(createId),
-    [groupConversationId, setGroupConversationId] = useState(createId);
-  const [singleMessages, setSingleMessages] = useState<Message[]>([]),
-    [groupMessages, setGroupMessages] = useState<Message[]>([]);
+    [listing, setListing] = useState({query:"", page:1}),
+    [recipeLoading,setRecipeLoading] = useState(false),
+    [recipeError,setRecipeError] = useState(""),
+    [graphTarget,setGraphTarget] = useState<{query:string} | null>(null);
+  const [evaluation, setEvaluation] = useState<any>();
+  const [evaluationError, setEvaluationError] = useState("");
+  const [evaluationRevision, setEvaluationRevision] = useState(0);
+  const [singleMessages, setSingleMessages] = useState<Message[]>([]);
+  const [profileError,setProfileError]=useState(""), [profileRevision,setProfileRevision]=useState(0);
   const [detailRecipeId, setDetailRecipeId] = useState("");
-  const inFlightRef = useRef(new Set<string>());
+  const singleChat = useRef<{id: string; request?: AbortController}>({id: ""});
 
+  function resetSingleConversation(draft = "") {
+    singleChat.current.request?.abort();
+    singleChat.current = { id: createId() };
+    setSingleMessages([]);
+    setSingleOut(undefined);
+    setStreamMenu(null);      // 流式菜单也要清，否则右边还挂着上一轮的菜
+    setStreamSteps([]);
+    setStepsOpen(false);
+    setSingleQuery(draft);
+    setLoading("");
+    setError("");
+    setToast("");
+  }
+
+  useEffect(()=>{
+    document.title=tab==="首页" ? "方太膳食智研" : `${labelOf(tab)} · 方太膳食智研`;
+  },[tab]);
+  useSchemeAMotion(`${account ? account.role : "guest"}:${tab}`);
+  useEffect(()=>{
+    const loginAgain=()=>{
+      setSession(null); setTab("登录"); setDetailRecipeId(""); setGraphTarget(null); setToast("");
+    };
+    window.addEventListener("dietary-session-expired",loginAgain);
+    return ()=>window.removeEventListener("dietary-session-expired",loginAgain);
+  },[]);
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (url.searchParams.get("view") !== "dashboard") return;
+    url.searchParams.delete("view");
+    const user = getSession()?.user;
+    url.hash = user?.role === "ADMIN" ? "admin/dashboard" : "home/overview";
+    history.replaceState(history.state, "", url);
+  }, []);
   useEffect(() => {
     api("/health")
       .then(setStats)
@@ -351,38 +449,56 @@ function App() {
   useEffect(() => {
     if (!account) {
       setUsers([]);
+      setSingleSelected([]);
+      setProfileError("");
+      resetSingleConversation("今晚想吃清淡一点的家常饭");
+      setRecipes([]); setRecipeTotal(0); setRecipeQuery(""); setListing({query:"",page:1});
       return;
     }
-    const path =
-      account.role === "ADMIN"
-        ? "/api/v1/admin/profiles"
-        : "/api/v1/me/profile";
-    api(path)
+    const controller=new AbortController();
+    setProfileError("");
+    if(account.role !== "USER") { setUsers([]); setSingleSelected([]); return; }
+    api("/api/v1/me/profile", {signal:controller.signal})
       .then((data) => {
+        if(controller.signal.aborted) return;
         const list = Array.isArray(data) ? data : [data];
         setUsers(list);
         if (list.length) setSingleSelected([String(list[0].id)]);
       })
       .catch((e) => {
-        setError(e.message);
-        if (e.message.includes("登录")) {
-          clearSession();
-          setSession(null);
-          setTab("登录");
-        }
+        if(controller.signal.aborted) return;
+        setProfileError(e.message);
       });
-    if (account.role === "ADMIN")
-      api("/api/v1/evaluation/latest")
-        .then(setEvaluation)
-        .catch(() => undefined);
-  }, [account?.id, account?.role]);
+    return ()=>controller.abort();
+  }, [account?.id, account?.role, profileRevision]);
   useEffect(() => {
-    if (tab === "菜谱库") loadRecipes(recipePage);
-    if (tab === "评测中心")
-      api("/api/v1/evaluation/latest")
-        .then(setEvaluation)
-        .catch((e) => setError(e.message));
-  }, [tab, recipePage]);
+    if (tab !== "评测中心" || account?.role !== "ADMIN") return;
+    const controller = new AbortController();
+    setEvaluation(undefined);
+    setEvaluationError("");
+    api("/api/v1/evaluation/latest", { signal: controller.signal })
+      .then((report) => {
+        if (!controller.signal.aborted) setEvaluation(report);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setEvaluationError(e.message || "请求失败，请稍后重试。");
+      });
+    return () => controller.abort();
+  }, [tab, account?.id, account?.role, evaluationRevision]);
+  useEffect(() => {
+    if (tab !== "菜谱库" || !account) return;
+    const controller = new AbortController();
+    setRecipeLoading(true);
+    setRecipeError("");
+    const params = new URLSearchParams({
+      q: listing.query, offset: String((listing.page - 1) * RECIPE_PAGE_SIZE), limit: String(RECIPE_PAGE_SIZE),
+    });
+    api(`/api/v1/recipes?${params}`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) { setRecipes(data.items); setRecipeTotal(data.total); } })
+      .catch(reason => { if (!controller.signal.aborted) setRecipeError(reason.message); })
+      .finally(() => { if (!controller.signal.aborted) setRecipeLoading(false); });
+    return () => controller.abort();
+  }, [tab, listing, account?.id]);
   useEffect(() => {
     if (!toast) return;
     const id = setTimeout(() => setToast(""), 2600);
@@ -397,136 +513,158 @@ function App() {
     return () => removeEventListener("pointermove", move);
   }, []);
 
-  async function loadRecipes(page = 1) {
-    setLoading("recipes");
-    setError("");
-    try {
-      const offset = (page - 1) * PAGE_SIZE;
-      const data = await api(
-        `/api/v1/recipes?q=${encodeURIComponent(recipeQuery)}&offset=${offset}&limit=${PAGE_SIZE}`,
-      );
-      setRecipes(data.items);
-      setRecipeTotal(data.total);
-    } catch (e: any) {
-      setError(e.message);
-    } finally {
-      setLoading("");
-    }
-  }
   async function runSingle(override?: string, removeConstraintId?: string) {
     const sent = (typeof override === "string" ? override : singleQuery).trim();
-    if (!sent || !singleSelected[0] || inFlightRef.current.has("single")) return;
-    inFlightRef.current.add("single");
+    const requestSession = getSession()?.access_token;
+    const chat = singleChat.current;
+    if (!sent || !singleSelected[0] || !requestSession || chat.request) return;
+    if (!chat.id) chat.id = createId();
+    const controller = new AbortController();
+    chat.request = controller;
+    const isCurrent = () => singleChat.current === chat && getSession()?.access_token === requestSession;
     const clientMessageId = createId();
     setSingleMessages((old) => [...old, { role: "user", text: sent }]);
     setSingleQuery("");
     setLoading("single");
     setError("");
     try {
-      const result = await api(
-        `/v1/conversations/${singleConversationId}/turns`,
-        {
+      const payload = {
+        user_id: singleSelected[0],
+        use_account_model: true,
+        query: sent,
+        dish_count: 4,
+        client_message_id: clientMessageId,
+        remove_constraint_id: removeConstraintId,
+        brief: briefMode,
+      };
+      // 流式：先占位一条 AI 消息，逐 token 追加，done 时用完整响应刷新菜单
+      let streamed = "";
+      setStreamSteps([]);
+      setStepsOpen(true);        // 思考阶段：步骤默认展开
+      setStreamMenu(null);
+      let bubbleOpened = false;   // 首个 token 到了才建气泡，避免空气泡与"正在输入"叠在一起
+      let pendingMenu: any[] | null = null;   // 菜单先暂存，和首字一起渲染
+      const patchLast = (text: string) =>
+        setSingleMessages((old) => {
+          if (!bubbleOpened) {
+            bubbleOpened = true;
+            return [...old, { role: "assistant", text }];
+          }
+          const next = [...old];
+          for (let i = next.length - 1; i >= 0; i -= 1) {
+            if (next[i].role === "assistant") { next[i] = { ...next[i], text }; break; }
+          }
+          return next;
+        });
+      let streamedOk = false;
+      try {
+        const resp = await fetch(API_BASE + `/v1/conversations/${chat.id}/turns/stream`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            user_id: singleSelected[0],
-            query: sent,
-            dish_count: 4,
-            client_message_id: clientMessageId,
-            remove_constraint_id: removeConstraintId,
-          }),
-        },
-      );
-      setSingleOut(result);
-      setSingleMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          text: asText(result.assistant_message, "菜单已更新。"),
-        },
-      ]);
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${requestSession}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok || !resp.body) throw new Error(`流式接口 ${resp.status}`);
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finalResponse: any = null;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx = buffer.indexOf("\n\n");
+          while (idx >= 0) {
+            const chunk = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            idx = buffer.indexOf("\n\n");
+            const evLine = chunk.split("\n").find((l) => l.startsWith("event: "));
+            const dataLine = chunk.split("\n").find((l) => l.startsWith("data: "));
+            if (!evLine || !dataLine) continue;
+            const ev = evLine.slice(7).trim();
+            let data: any = null;
+            try { data = JSON.parse(dataLine.slice(6)); } catch { continue; }
+            if (ev === "step") {
+              const label = String(data.label || "");
+              if (label) setStreamSteps((old) => [...old, label]);
+            } else if (ev === "meta") {
+              // 先只暂存，不渲染：等第一个字出来时，菜单和正文同帧出现
+              if (Array.isArray(data.menu) && data.menu.length) pendingMenu = data.menu;
+            } else if (ev === "delta") {
+              if (!streamed && !bubbleOpened) {
+                setStepsOpen(false);                 // 正文开始 → 收起思考
+                if (pendingMenu) setStreamMenu(pendingMenu);   // 菜品与首字同时出现
+              }
+              streamed += data.t || "";
+              patchLast(streamed);
+            } else if (ev === "done") {
+              finalResponse = data.response;
+            }
+          }
+        }
+        if (!isCurrent()) return;
+        if (finalResponse) {
+          setSingleOut(finalResponse);
+          const finalText = asText(finalResponse.assistant_message, streamed || "菜单已更新。");
+          patchLast(finalText);
+        }
+        streamedOk = true;
+      } catch (streamErr) {
+        if (streamedOk) throw streamErr;
+        // 流式失败：回退一次性接口
+        const result = await planningTurn(
+          `/v1/conversations/${chat.id}/turns`,
+          {
+            method: "POST",
+            signal: controller.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+        );
+        if (!isCurrent()) return;
+        setSingleOut(result);
+        setSingleMessages((old) => [
+          ...old,
+          { role: "assistant", text: asText(result.assistant_message, "菜单已更新。") },
+        ]);
+      }
       setToast("单人需求已应用到当前菜单");
     } catch (e: any) {
+      if (!isCurrent()) return;
       setError(e.message);
       setSingleMessages((old) => [
         ...old,
         { role: "assistant", text: `本轮未修改菜单：${e.message}` },
       ]);
     } finally {
-      inFlightRef.current.delete("single");
-      setLoading("");
+      if (isCurrent()) {
+        chat.request = undefined;
+        setLoading("");
+      }
     }
   }
-  async function runGroup(override?: string, removeConstraintId?: string) {
-    const sent = (typeof override === "string" ? override : groupQuery).trim();
-    if (!sent || inFlightRef.current.has("group")) return;
-    inFlightRef.current.add("group");
-    const clientMessageId = createId();
-    setGroupMessages((old) => [...old, { role: "user", text: sent }]);
-    setGroupQuery("");
-    setLoading("group");
+  useEffect(()=>{
+    const restore=()=>{
+      const route=readSpace(account?.role);
+      const previous=history.state;
+      setTab(route ? (account ? route.tab : "登录") : (account && previous?.account===account.id ? previous.tab : "首页"));
+      setEntryId(route?.id || "");setDetailRecipeId("");setGraphTarget(null);setError("");
+    };
+    window.addEventListener("popstate",restore);window.addEventListener("hashchange",restore);
+    return ()=>{window.removeEventListener("popstate",restore);window.removeEventListener("hashchange",restore);};
+  },[account?.id,account?.role]);
+  const go = (next: Tab, id="") => {
+    const user=getSession()?.user;
+    const route=(user?.role==="ADMIN" ? adminRoutes : userRoutes).find(item=>item.name===next);
+    const hash=route ? "#"+route.path+(id ? "/"+encodeURIComponent(id) : "") : "";
+    if(location.hash!==hash || tab!==next)history.pushState({account:user?.id,tab:next},"",location.pathname+location.search+hash);
+    setEntryId(id);setTab(next);
+    if(next!=="菜谱库") setGraphTarget(null);
     setError("");
-    try {
-      const dishCount = Math.min(
-        12,
-        Math.max(4, Math.ceil(participantCount * 1.1)),
-      );
-      const result = await api(
-        `/v1/group-conversations/${groupConversationId}/turns`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            participant_count: participantCount,
-            query: sent,
-            dish_count: dishCount,
-            client_message_id: clientMessageId,
-            remove_constraint_id: removeConstraintId,
-          }),
-        },
-      );
-      setGroupOut(result);
-      if (Number(result.participant_count))
-        setParticipantCount(Number(result.participant_count));
-      setGroupMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          text: asText(result.assistant_message, "宴请菜单已更新。"),
-        },
-      ]);
-      setToast(
-        `${Number(result.participant_count) || participantCount} 人宴请需求已应用`,
-      );
-    } catch (e: any) {
-      setError(e.message);
-      setGroupMessages((old) => [
-        ...old,
-        { role: "assistant", text: `本轮未修改菜单：${e.message}` },
-      ]);
-    } finally {
-      inFlightRef.current.delete("group");
-      setLoading("");
-    }
-  }
-  const changeSingleUser = (value: string[]) => {
-    setSingleSelected(value);
-    setSingleConversationId(createId());
-    setSingleMessages([]);
-    setSingleOut(undefined);
-    setSingleQuery("");
-  };
-  const changeParticipantCount = (value: number) => {
-    setParticipantCount(value);
-    setGroupConversationId(createId());
-    setGroupMessages([]);
-    setGroupOut(undefined);
-    setGroupQuery("");
-  };
-  const go = (next: Tab) => {
-    setTab(next);
-    setError("");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0, behavior: "instant" });
   };
   const enter = () =>
     account
@@ -534,10 +672,11 @@ function App() {
       : go("登录");
   const signedIn = (value: Session) => {
     setSession(value);
-    go(value.user.role === "ADMIN" ? "仪表盘" : "我的首页");
+    const route=readSpace(value.user.role);
+    go(route?.tab || (value.user.role === "ADMIN" ? "仪表盘" : "我的首页"),route?.id);
   };
   const signOut = async () => {
-    await logout();
+    try { await logout(); } catch { /* logout always clears the local session */ }
     setSession(null);
     setUsers([]);
     go("首页");
@@ -546,36 +685,36 @@ function App() {
     { name: "我的首页" as Tab, icon: Home },
     { name: "健康概览" as Tab, icon: BarChart3 },
     { name: "单人规划" as Tab, icon: UserRound },
-    { name: "多人宴请" as Tab, icon: Users },
     { name: "家庭健康" as Tab, icon: HeartPulse },
     { name: "家庭食材" as Tab, icon: Refrigerator },
     { name: "我的厨房" as Tab, icon: Utensils },
     { name: "膳食计划" as Tab, icon: CalendarDays },
-    { name: "购物清单" as Tab, icon: ShoppingBasket },
     { name: "菜谱库" as Tab, icon: BookOpen },
-    { name: "我的方案" as Tab, icon: SearchCheck },
-    { name: "我的收藏" as Tab, icon: HeartPulse },
     { name: "个人档案" as Tab, icon: HeartPulse },
     { name: "营养报告" as Tab, icon: FileText },
   ];
   const adminNav = [
     { name: "仪表盘" as Tab, icon: LayoutDashboard },
     { name: "健康规则" as Tab, icon: ShieldCheck },
+    { name: "场景设置" as Tab, icon: SlidersHorizontal },
     { name: "用户管理" as Tab, icon: Users },
-    { name: "用户档案" as Tab, icon: HeartPulse },
     { name: "菜谱管理" as Tab, icon: BookOpen },
-    { name: "数据导入" as Tab, icon: Upload },
     { name: "菜谱库" as Tab, icon: Database },
     { name: "系统日志" as Tab, icon: List },
     { name: "评测中心" as Tab, icon: BarChart3 },
   ];
   const nav = account?.role === "ADMIN" ? adminNav : userNav;
+  const space=account?.role==="USER" ? spaces.find(group=>group.tabs.some(item=>item.name===tab)) : undefined;
+  const navTab=space?.root || tab;
+  const openPlan=(id:string)=>go("我的方案",id);
   if (tab === "首页") return <Landing enter={enter} />;
   if (tab === "登录" || !account)
     return <LoginScreen onLogin={signedIn} onBack={() => go("首页")} />;
   return (
-    <div className="app">
-      <a className="skip" href="#content">
+    <div className={account.role === "USER" ? "app user-workspace" : "app admin-workspace"}>
+      <a className="skip" href="#content" onClick={event=>{
+        event.preventDefault(); document.getElementById("content")?.focus();
+      }}>
         跳到主要内容
       </a>
       <Ambient />
@@ -592,30 +731,17 @@ function App() {
         <div className="side-label">
           {account.role === "ADMIN" ? "管理后台" : "我的膳食空间"}
         </div>
-        <nav className="nav-list" aria-label="主导航">
-          {nav.map(({ name, icon: Icon }) => (
-            <button
-              key={name}
-              className={`nav-item ${tab === name ? "active" : ""}`}
-              onClick={() => go(name)}
-              aria-current={tab === name ? "page" : undefined}
-            >
-              <Icon aria-hidden="true" />
-              <span>{name === "菜谱库" ? "菜谱知识库" : name}</span>
-            </button>
-          ))}
-        </nav>
-        <div className="side-foot account-foot">
-          <div>
-            <span className="account-dot">
+        <WorkspaceNavigation items={nav} active={navTab} go={go}/>
+        <div className="workspace-account">
+            <span className="workspace-account-avatar" aria-hidden="true">
               {account.username.slice(0, 1).toUpperCase()}
             </span>
-            <b>{account.username}</b>
-          </div>
-          <p>{account.role === "ADMIN" ? "管理员账号" : "普通用户账号"}</p>
-          <button onClick={signOut}>
-            <LogOut />
-            退出登录
+            <div className="workspace-account-identity">
+              <b title={account.username}>{account.username}</b>
+              <small>{account.role === "ADMIN" ? "管理员账号" : "普通用户账号"}</small>
+            </div>
+          <button type="button" onClick={signOut} title="退出登录" aria-label="退出登录">
+            <LogOut aria-hidden="true" />
           </button>
         </div>
       </aside>
@@ -624,13 +750,16 @@ function App() {
           <div className="breadcrumb">
             <span>方太膳食智研</span>
             <i>/</i>
-            <b>{tab}</b>
+            <b>{labelOf(tab)}</b>
           </div>
-          <TopActions go={go} account={account} signOut={signOut} />
+          <TopActions go={go} account={account} signOut={signOut} onModelChange={() => {
+            resetSingleConversation();
+            window.dispatchEvent(new Event("dietary-model-changed"));
+          }} />
         </header>
-        <main className="workspace" id="content">
+        <main className="workspace" id="content" tabIndex={-1}>
           {error && (
-            <div className="error-banner">
+            <div className="error-banner" role="alert">
               <ShieldCheck />
               <span>{error}</span>
               <button onClick={() => setError("")}>关闭</button>
@@ -638,8 +767,10 @@ function App() {
           )}
           <PageErrorBoundary key={tab}>
             <div className="view active">
+              {space && <nav className="space-tabs" aria-label="页内导航">{space.tabs.map(item=><button key={item.name}
+                aria-current={tab===item.name?"page":undefined} className={tab===item.name?"active":""} onClick={()=>go(item.name)}>{item.label}</button>)}</nav>}
               {tab === "我的首页" && (
-                <UserHome account={account} go={(page) => go(page as Tab)} />
+                <UserHome openPlan={openPlan} account={account} go={(page) => go(page as Tab)} />
               )}
               {tab === "健康概览" && <Suspense fallback={<div className="report-loading">正在加载健康概览…</div>}><HealthOverviewPage go={(page) => go(page as Tab)} /></Suspense>}
               {tab === "智能总览" && (
@@ -648,11 +779,18 @@ function App() {
               {tab === "单人规划" && (
                 <SinglePlanner
                   users={users}
-                  selected={singleSelected}
-                  setSelected={changeSingleUser}
+                  profileError={profileError}
+                  retryProfile={()=>setProfileRevision(value=>value+1)}
+                  onNewChat={() => resetSingleConversation()}
                   query={singleQuery}
                   setQuery={setSingleQuery}
                   run={runSingle}
+                  brief={briefMode}
+                  onToggleBrief={setBriefMode}
+                  steps={streamSteps}
+                  stepsOpen={stepsOpen}
+                  onToggleSteps={setStepsOpen}
+                  streamMenu={streamMenu}
                   loading={loading === "single"}
                   messages={singleMessages}
                   data={singleOut}
@@ -665,73 +803,43 @@ function App() {
                   }
                 />
               )}
-              {tab === "多人宴请" && (
-                <GroupPlanner
-                  count={participantCount}
-                  setCount={changeParticipantCount}
-                  query={groupQuery}
-                  setQuery={setGroupQuery}
-                  run={runGroup}
-                  loading={loading === "group"}
-                  messages={groupMessages}
-                  data={groupOut}
-                  onDetail={setDetailRecipeId}
-                  onReplace={(dish: any) =>
-                    runGroup(`把${asText(dish?.name, "这道菜")}换一道，其他菜保持不变`)
-                  }
-                  onRemoveConstraint={(id: string) =>
-                    runGroup("取消这项要求，其他条件保持不变", id)
-                  }
-                />
-              )}
               {tab === "家庭健康" && <FamilyHealthPage onRecipe={setDetailRecipeId} />}
               {tab === "家庭食材" && <FridgePage />}
               {tab === "我的厨房" && <KitchenPage />}
-              {tab === "膳食计划" && <PlanPage onRecipe={setDetailRecipeId} />}
-              {tab === "购物清单" && <ShoppingPage />}
-              {tab === "我的方案" && <SavedPlansPage />}
-              {tab === "我的收藏" && <FavoritesPage onRecipe={setDetailRecipeId} />}
+              {tab === "膳食计划" && <PlanPage openPlan={openPlan} onNewChat={() => { resetSingleConversation(); go("单人规划"); }}/>}
+              {tab === "购物清单" && <ShoppingPage key={entryId} initialId={entryId} onSelect={id=>go("购物清单",id)}/>}
+              {tab === "我的方案" && (entryId ? <PlanDetailPage key={entryId} id={entryId} openPlan={openPlan} back={()=>go("我的方案")} onRecipe={setDetailRecipeId} openShopping={id=>go("购物清单",id)}/> : <SavedPlansPage open={openPlan}/>)}
+              {tab === "我的收藏" && <FavoritesPage revision={favoriteRevision} onRecipe={setDetailRecipeId} />}
               {tab === "个人档案" && <MyProfilePage />}
               {tab === "营养报告" && <Suspense fallback={<div className="report-loading">正在加载报告中心…</div>}><NutritionReportPage go={(page) => go(page as Tab)} /></Suspense>}
               {tab === "仪表盘" && <AdminDashboardPage />}
               {tab === "健康规则" && <AdminHealthRulesPage />}
+              {tab === "场景设置" && <AdminScenariosPage />}
               {tab === "用户管理" && <AdminUsersPage />}
-              {tab === "用户档案" && (
-                <Profiles
-                  users={users}
-                  canManage={account.role === "ADMIN"}
-                  onUpdated={(updated) =>
-                    setUsers((current) =>
-                      current.map((item) =>
-                        String(item.id) === String(updated.id) ? updated : item,
-                      ),
-                    )
-                  }
-                />
-              )}
               {tab === "菜谱管理" && (
                 <AdminRecipesPage onRecipe={setDetailRecipeId} />
               )}
-              {tab === "数据导入" && <AdminImportsPage />}
               {tab === "系统日志" && <AdminLogsPage />}
               {tab === "菜谱库" && (
                 <RecipeLibrary
                   recipes={recipes}
                   total={recipeTotal}
-                  page={recipePage}
-                  setPage={setRecipePage}
+                  page={listing.page}
+                  setPage={(page:number)=>setListing(previous=>({...previous,page}))}
                   query={recipeQuery}
                   setQuery={setRecipeQuery}
-                  search={() => {
-                    setRecipePage(1);
-                    loadRecipes(1);
-                  }}
-                  loading={loading === "recipes"}
+                  search={(query:string)=>setListing(previous=>({...previous,query:query.trim(),page:1}))}
+                  appliedQuery={listing.query}
+                  graphTarget={graphTarget}
+                  loading={recipeLoading}
+                  error={recipeError}
                   onDetail={setDetailRecipeId}
                   canManage={account.role === "ADMIN"}
                 />
               )}
-              {tab === "评测中心" && <Evaluation data={evaluation} />}
+              {tab === "评测中心" && (
+                <Evaluation data={evaluation} error={evaluationError} onRetry={() => setEvaluationRevision((n) => n + 1)} />
+              )}
             </div>
           </PageErrorBoundary>
         </main>
@@ -744,10 +852,12 @@ function App() {
       )}
       {detailRecipeId && (
         <RecipeDetailModal
+          key={detailRecipeId} onFavoriteChange={()=>setFavoriteRevision(r=>r+1)}
+          openShopping={account.role==="USER" ? id=>{setDetailRecipeId("");go("购物清单",id);} : undefined}
           recipeId={detailRecipeId}
           close={() => setDetailRecipeId("")}
           openGraph={(name) => {
-            sessionStorage.setItem("fotile-open-recipe-graph", "1");
+            setGraphTarget({query:name});
             setRecipeQuery(name);
             setDetailRecipeId("");
             go("菜谱库");
@@ -775,11 +885,56 @@ function Landing({ enter }: { enter: () => void }) {
     <main className="home-frame-shell">
       <iframe
         key={visit}
-        src={`/home.html?v=${visit}`}
+        src={`${import.meta.env.BASE_URL}home.html?v=${visit}`}
         title="方太膳食智研品牌首页"
       />
     </main>
   );
+}
+function WorkspaceNavigation({items,active,go}: {
+  items:{name:Tab; icon:typeof Home}[]; active:Tab; go:(tab:Tab)=>void;
+}) {
+  const [expanded,setExpanded]=useState(false);
+  const root=useRef<HTMLDivElement>(null);
+  const nav=useRef<HTMLElement>(null);
+  const trigger=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    if(expanded || !nav.current) return;
+    const list=nav.current;
+    const reveal=()=>{
+      if(list.scrollWidth<=list.clientWidth) return;
+      const item=list.querySelector<HTMLElement>('[aria-current="page"]');
+      if(item) list.scrollLeft+=item.getBoundingClientRect().left-list.getBoundingClientRect().left;
+    };
+    const observer=new ResizeObserver(reveal); observer.observe(list); reveal();
+    return ()=>observer.disconnect();
+  },[active,expanded]);
+  useEffect(()=>{
+    if(!expanded) return;
+    nav.current?.querySelector<HTMLElement>('[aria-current="page"]')?.focus();
+    const dismiss=(event:PointerEvent)=>{if(!root.current?.contains(event.target as Node))setExpanded(false);};
+    const escape=(event:KeyboardEvent)=>{
+      if(event.key==="Escape"){setExpanded(false);trigger.current?.focus();}
+    };
+    const desktop=matchMedia("(min-width:841px)");
+    const resize=()=>{if(desktop.matches)setExpanded(false);};
+    document.addEventListener("pointerdown",dismiss); document.addEventListener("keydown",escape);
+    desktop.addEventListener("change",resize);
+    return ()=>{document.removeEventListener("pointerdown",dismiss);document.removeEventListener("keydown",escape);desktop.removeEventListener("change",resize);};
+  },[expanded]);
+  return <div ref={root} className={`workspace-nav${expanded ? " expanded" : ""}`}>
+    <nav className="nav-list" id="workspace-nav-list" ref={nav} aria-label="主导航">
+      {items.map(({name,icon:Icon})=><button key={name} className={`nav-item${active===name ? " active" : ""}`}
+        aria-current={active===name ? "page" : undefined} onClick={()=>{setExpanded(false);go(name);}}>
+        <Icon aria-hidden="true"/><span>{labelOf(name)}</span>
+      </button>)}
+    </nav>
+    <button className="nav-expand" ref={trigger} aria-label={expanded ? "收起全部功能" : "展开全部功能"}
+      aria-expanded={expanded} aria-controls="workspace-nav-list" onClick={()=>setExpanded(!expanded)}>
+      {expanded ? <X aria-hidden="true"/> : <LayoutGrid aria-hidden="true"/>}
+      <span>{expanded ? "收起" : "全部"}</span>
+    </button>
+  </div>
 }
 function ViewHead({
   title,
@@ -787,19 +942,19 @@ function ViewHead({
   badge,
 }: {
   title: string;
-  description: string;
-  badge: string;
+  description?: string;
+  badge?: string;
 }) {
   return (
     <div className="view-head">
       <div>
         <h1>{title}</h1>
-        <p>{description}</p>
+        {description && <p>{description}</p>}
       </div>
-      <span className="head-chip">
+      {badge && <span className="head-chip">
         <i />
         {badge}
-      </span>
+      </span>}
     </div>
   );
 }
@@ -807,42 +962,19 @@ function TopActions({
   go,
   account,
   signOut,
+  onModelChange,
 }: {
   go: (tab: Tab) => void;
   account: Account;
   signOut: () => void;
+  onModelChange: () => void;
 }) {
-  const [open, setOpen] = useState<"search" | "notice" | "account" | null>(
+  const [open, setOpen] = useState<"search" | "notice" | "account" | "model" | null>(
       null,
     ),
     [query, setQuery] = useState("");
-  const root = useRef<HTMLDivElement>(null),
-    pages: Tab[] =
-      account.role === "ADMIN"
-        ? [
-            "仪表盘",
-            "健康规则",
-            "用户管理",
-            "用户档案",
-            "菜谱管理",
-            "数据导入",
-            "系统日志",
-            "评测中心",
-          ]
-        : [
-            "我的首页",
-            "单人规划",
-            "多人宴请",
-            "家庭健康",
-            "家庭食材",
-            "我的厨房",
-            "膳食计划",
-            "购物清单",
-            "我的方案",
-            "我的收藏",
-            "个人档案",
-            "菜谱库",
-          ];
+  const root = useRef<HTMLDivElement>(null);
+  const pages=(account.role==="ADMIN" ? adminRoutes : userRoutes).map(route=>route.name);
   const results = pages.filter((page) =>
     (page === "菜谱库" ? "菜谱库 菜谱知识库" : page).includes(query.trim()),
   );
@@ -851,8 +983,11 @@ function TopActions({
         if (root.current && !root.current.contains(event.target as Node))
           setOpen(null);
       },
-      escape = (event: KeyboardEvent) =>
-        event.key === "Escape" && setOpen(null);
+      escape = (event: KeyboardEvent) => {
+        if(event.key !== "Escape") return;
+        const trigger=root.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]');
+        if(trigger){setOpen(null);trigger.focus();}
+      };
     addEventListener("pointerdown", close);
     addEventListener("keydown", escape);
     return () => {
@@ -860,7 +995,7 @@ function TopActions({
       removeEventListener("keydown", escape);
     };
   }, []);
-  const toggle = (next: "search" | "notice" | "account") =>
+  const toggle = (next: "search" | "notice" | "account" | "model") =>
     setOpen((current) => (current === next ? null : next));
   const navigate = (page: Tab) => {
     go(page);
@@ -869,9 +1004,12 @@ function TopActions({
   };
   return (
     <div className="top-actions" ref={root}>
+      <ModelSourceSwitch key={account.id} account={account} open={open === "model"}
+        toggle={() => toggle("model")} onChange={onModelChange} />
       <button
         className={`icon-btn ${open === "search" ? "active" : ""}`}
         aria-label="全局搜索"
+        title="全局搜索"
         aria-expanded={open === "search"}
         aria-controls="global-search-panel"
         onClick={() => toggle("search")}
@@ -881,6 +1019,7 @@ function TopActions({
       <button
         className={`icon-btn ${open === "notice" ? "active" : ""}`}
         aria-label="消息中心"
+        title="消息中心"
         aria-expanded={open === "notice"}
         aria-controls="notice-panel"
         onClick={() => toggle("notice")}
@@ -890,13 +1029,14 @@ function TopActions({
       <button
         className={`avatar-btn ${open === "account" ? "active" : ""}`}
         aria-label="打开账户菜单"
+        title="账户菜单"
         aria-expanded={open === "account"}
         aria-controls="account-panel"
         onClick={() => toggle("account")}
       >
         {account.username.slice(0, 1).toUpperCase()}
       </button>
-      {open && (
+      {open && open !== "model" && (
         <section
           className={`top-popover ${open}`}
           id={`${open === "search" ? "global-search" : open}-panel`}
@@ -917,7 +1057,9 @@ function TopActions({
                   ? "消息中心"
                   : "系统菜单"}
             </b>
-            <button onClick={() => setOpen(null)} aria-label="关闭">
+            <button onClick={() => {
+              root.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();setOpen(null);
+            }} aria-label="关闭">
               <X />
             </button>
           </header>
@@ -929,7 +1071,8 @@ function TopActions({
                   autoFocus
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="搜索单人规划、菜谱或评测"
+                  aria-label="搜索功能名称"
+                  placeholder={account.role==="ADMIN" ? "搜索菜谱管理、用户管理等功能" : "搜索家庭健康、菜谱等功能"}
                 />
               </label>
               <div className="search-results">
@@ -970,7 +1113,7 @@ function TopActions({
                 }
               >
                 <UserRound />
-                账户与档案
+                {account.role === "ADMIN" ? "管理仪表盘" : "账户与档案"}
               </button>
               <button onClick={() => navigate("首页")}>
                 <Home />
@@ -1003,12 +1146,13 @@ function Dashboard({
 }) {
   const score = observedScore(evaluation),
     safety = toPercent(evaluation?.safety?.hard_constraint_satisfaction_rate);
+  const engine = stats.llm === "DeepSeekProvider" ? "DeepSeek" : stats.llm === "QwenProvider" ? "千问" : "模型";
   return (
     <>
       <ViewHead
         title="今天想吃点什么？"
         description="从我的身体状态和这一餐的想法出发，找到安全、真实又合口味的选择。"
-        badge={stats.llm_configured ? "千问引擎在线" : "智能引擎待连接"}
+        badge={stats.llm_configured ? `${engine}引擎已配置` : "智能引擎待连接"}
       />
       <article className="hero-strip glass">
         <div>
@@ -1044,9 +1188,9 @@ function Dashboard({
         />
         <Stat
           label="智能引擎"
-          value={stats.llm_configured ? "千问" : "未连接"}
+          value={stats.llm_configured ? engine : "未连接"}
           detail={
-            stats.llm_configured ? "千问接口已连接" : "请配置有效访问密钥"
+            stats.llm_configured ? stats.llm_intent_model : "请配置有效访问密钥"
           }
           icon={<Zap />}
         />
@@ -1066,12 +1210,12 @@ function Dashboard({
             <ActivityRow
               icon={<MessageSquare />}
               title="规划即对话"
-              detail="单人和多人页面都能连续追加、否定、替换与回滚"
+              detail="个人与家庭共餐对话均可追加要求、换菜或回到上一版"
             />
             <ActivityRow
               icon={<Users />}
-              title="多人宴请对话模式"
-              detail="选择用餐人数，再通过多轮对话描述整桌需求"
+              title="家庭共餐对话"
+              detail="选择本次用餐的家人，结合成员档案安排一桌菜"
             />
             <ActivityRow
               icon={<Database />}
@@ -1168,231 +1312,81 @@ function UserChoice({ users }: { users: User[] }) {
         </b>
         <small>
           {user
-            ? `健康状态：${user.特殊人群.join("、") || "普通健康"}；需要避开：${user.过敏食材.join("、") || "无"}`
+            ? `健康状态：${joinText(user.特殊人群) || "普通健康"}；需要避开：${joinText(user.过敏食材) || "无"}`
             : "稍候片刻"}
         </small>
       </span>
     </div>
   );
 }
-function LoadingMask({ show, label }: { show: boolean; label: string }) {
-  return show ? (
-    <div className="loading-mask">
-      <div>
-        <i className="loader" />
-        <b>{label}</b>
-        <small>正在结合你的情况认真挑选</small>
-      </div>
-    </div>
-  ) : null;
-}
 function SinglePlanner(p: any) {
-  const suggestions = asList(p.data?.suggestions).length
-    ? p.data.suggestions
-    : ["今天想吃得清淡一点", "用冰箱现有食材做饭", "再简单一点", "回到上一版"];
+  // 流式过程中菜单先到：合并进 data，菜品板立即显示
+  const boardData = p.streamMenu
+    ? { ...(p.data || {}), menu: p.streamMenu, current_menu: p.streamMenu }
+    : p.data;
   return (
-    <>
-      <ViewHead
-        title="安排我的这一餐"
-        description="说说今天想吃什么，也可以在对话中继续换菜、补充要求或回到上一版。"
-        badge="我的健康档案已生效"
-      />
+    <div className="single-planner-view">
+      <ViewHead title="安排我的这一餐" />
       <div className="chat-layout planner-layout">
         <PlanningChat
           context={
             <div className="chat-user">
-              <div>
-                <b>我的健康边界</b>
-                <small>本次推荐只使用当前账号的档案</small>
+              <div className="planning-chat-heading">
+                <div><b>我的健康边界</b><small>本次推荐只使用当前账号的档案</small></div>
+                <div className="chat-head-actions">
+                  <button
+                    type="button"
+                    className={"verbosity-toggle" + (p.brief === false ? " is-detail" : "")}
+                    onClick={() => p.onToggleBrief?.(!p.brief)}
+                    title="切换回答详略：简洁更快，详细更完整"
+                  >
+                    {p.brief === false ? "详细" : "简洁"}
+                  </button>
+                  <button type="button" className="new-planning-chat" onClick={p.onNewChat}><MessageSquarePlus aria-hidden="true"/>开启新对话</button>
+                </div>
               </div>
-              <UserChoice users={asList(p.users)} />
+              {p.profileError ? <div className="profile-retry" role="alert">
+                <span>{p.profileError}</span><button onClick={p.retryProfile}>重新读取档案</button>
+              </div> : <UserChoice users={asList(p.users)} />}
             </div>
           }
           messages={p.messages}
           loading={p.loading}
+          canSend={p.users.length>0}
           query={p.query}
           setQuery={p.setQuery}
           run={p.run}
+          brief={p.brief}
+          onToggleBrief={p.onToggleBrief}
+          steps={p.steps}
+          stepsOpen={p.stepsOpen}
+          onToggleSteps={p.onToggleSteps}
           welcomeTitle="今天想吃点什么？"
           welcomeText="我会结合你的健康情况、忌口、现有食材和时间来安排。"
           placeholder="例如：今晚清淡一点，半小时内能做好…"
-          quick={suggestions}
+          quick={SINGLE_PLANNER_PROMPTS}
         />
         <ConversationBoard
-          data={p.data}
+          data={boardData}
+          profileActive={p.users.length > 0}
           onDetail={p.onDetail}
           onReplace={p.onReplace}
           onRemoveConstraint={p.onRemoveConstraint}
         />
       </div>
-    </>
+    </div>
   );
 }
-function GroupPlanner(p: any) {
-  const suggestions = asList(p.data?.suggestions).length
-    ? p.data.suggestions
-    : [
-        "有小孩，别做辣的",
-        "大部分食材尽量共用",
-        "换一道清淡的",
-        "整套重新安排",
-      ];
-  return (
-    <>
-      <ViewHead
-        title="多人宴请规划"
-        description="选择用餐人数，再告诉我口味、主菜和时间，我来协调一桌菜的搭配。"
-        badge="整桌搭配已统一考虑"
-      />
-      <div className="chat-layout planner-layout">
-        <PlanningChat
-          context={
-            <div className="group-chat-context">
-              <div>
-                <b>这桌有多少人</b>
-                <small>调整人数后会重新开始一桌计划</small>
-              </div>
-              <label className="planner-select group-count-select">
-                <span>用餐人数</span>
-                <select
-                  value={p.count}
-                  onChange={(event) => p.setCount(Number(event.target.value))}
-                >
-                  {Array.from({ length: 30 }, (_, index) => index + 1).map(
-                    (count) => (
-                      <option key={count} value={count}>
-                        {count} 人
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-            </div>
-          }
-          messages={p.messages}
-          loading={p.loading}
-          query={p.query}
-          setQuery={p.setQuery}
-          run={p.run}
-          welcomeTitle={`安排一桌 ${p.count} 人的饭`}
-          welcomeText="可以告诉我谁不吃什么、喜欢什么口味、想用哪些主菜，以及多久需要上桌。"
-          placeholder="例如：六个人，一人不吃辣，主菜想吃鱼，45分钟内…"
-          quick={suggestions}
-        />
-        <ConversationBoard
-          data={p.data}
-          onDetail={p.onDetail}
-          onReplace={p.onReplace}
-          onRemoveConstraint={p.onRemoveConstraint}
-        />
-      </div>
-    </>
-  );
-}
-function ResultPanel({
-  data,
-  loading,
-  loadingLabel,
-  title,
-  subtitle,
-  group = false,
-}: {
-  data: any;
-  loading: boolean;
-  loadingLabel: string;
-  title: string;
-  subtitle: string;
-  group?: boolean;
-}) {
-  return (
-    <article className="result-panel glass">
-      <LoadingMask show={loading} label={loadingLabel} />
-      {!data && !loading ? (
-        <div className="empty-state">
-          <Utensils />
-          <h2>
-            {group ? "一桌人，也可以各得其所" : "让智能助手为这一餐认真想一想"}
-          </h2>
-          <p>
-            {group
-              ? "输入人数并描述宴请情境，系统会从对话中提取口味、忌口、时间与食材要求。"
-              : "选择我的健康档案并说出膳食需求后，这里将展示推荐理由、健康适配与真实菜谱来源。"}
-          </p>
-        </div>
-      ) : (
-        data && (
-          <div className="result-content">
-            <div className="result-top">
-              <div>
-                <h2>{title}</h2>
-                <p>{subtitle}</p>
-              </div>
-              <div className="validation">
-                <span>硬约束 ✓</span>
-                <span>真实性 ✓</span>
-                {group && (
-                  <span>{Number(data.participant_count) || 0} 人规模 ✓</span>
-                )}
-              </div>
-            </div>
-            <div className="result-summary">
-              {group && <b>多人宴请规划 · </b>}
-              {asText(data.explanation, "菜单已通过安全与真实性校验。")}
-            </div>
-            <div className="dish-grid">
-              {asList(data.menu).map((dish: any, index: number) => (
-                <DishCard
-                  dish={dish}
-                  index={index}
-                  key={asText(dish.recipe_id, String(index))}
-                />
-              ))}
-            </div>
-          </div>
-        )
-      )}
-    </article>
-  );
-}
-function DishCard({ dish, index }: { dish: any; index: number }) {
-  return (
-    <article
-      className="dish-card"
-      style={{ "--delay": `${index * 55}ms` } as React.CSSProperties}
-    >
-      <i className="dish-number">{String(index + 1).padStart(2, "0")}</i>
-      <h3>{asText(dish.name, "未命名菜品")}</h3>
-      <p>{joinText(dish.ingredients)}</p>
-      <div className="dish-meta">
-        <span>
-          <Clock3 /> {Number(dish.estimated_minutes) || 0} 分钟
-        </span>
-        {asList(dish.health_adaptation)
-          .slice(0, 1)
-          .map((x: any) => (
-            <span className="health" key={asText(x)}>
-              {asText(x)}
-            </span>
-          ))}
-      </div>
-      <footer>
-        <span>安全与真实性校验 ✓</span>
-        <span>来源行 {dish.provenance?.source_row ?? "—"}</span>
-      </footer>
-    </article>
-  );
-}
-
 function PlanningChat(p: any) {
   const messagesRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const node = messagesRef.current;
-    if (node) node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    if (node) node.scrollTo({ top: node.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   }, [p.messages, p.loading]);
   return (
     <article className="chat-panel glass" aria-busy={Boolean(p.loading)}>
       {p.context}
-      <div className="messages" ref={messagesRef}>
+      <div className="messages" ref={messagesRef} role="log" aria-label="规划对话">
         {asList(p.messages).length === 0 ? (
           <div className="chat-welcome">
             <MessageSquare />
@@ -1409,7 +1403,31 @@ function PlanningChat(p: any) {
             </div>
           ))
         )}
-        {p.loading && (
+        {asList(p.steps).length > 0 && (
+          <div
+            className={"think-steps" + (p.loading ? " is-live" : " is-done") + (p.stepsOpen ? " is-open" : "")}
+            onClick={() => p.onToggleSteps?.(!p.stepsOpen)}
+            role="button"
+            tabIndex={0}
+            aria-label="处理步骤"
+          >
+            <div className="think-head">
+              <span className="think-dot" aria-hidden="true" />
+              {p.loading
+                ? asList(p.steps)[asList(p.steps).length - 1]
+                : `已完成 ${asList(p.steps).length} 步`}
+              <span className="think-caret" aria-hidden="true">{p.stepsOpen ? "▾" : "▸"}</span>
+            </div>
+            {p.stepsOpen && (
+              <ol className="think-list">
+                {asList(p.steps).map((label: any, i: number) => (
+                  <li key={i}>{asText(label)}</li>
+                ))}
+              </ol>
+            )}
+          </div>
+        )}
+        {p.loading && asList(p.steps).length === 0 && (
           <div className="message assistant typing" aria-label="正在分析">
             <i />
             <i />
@@ -1428,10 +1446,11 @@ function PlanningChat(p: any) {
       </div>
       <div className="composer">
         <textarea
+          aria-label="这一餐的需求"
           value={asText(p.query)}
           onChange={(e) => p.setQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
+            if (p.canSend && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault();
               p.run();
             }
@@ -1441,7 +1460,7 @@ function PlanningChat(p: any) {
         <button
           className="send"
           onClick={p.run}
-          disabled={p.loading || !asText(p.query).trim()}
+          disabled={p.loading || !p.canSend || !asText(p.query).trim()}
           aria-label="发送消息"
         >
           <Send />
@@ -1450,7 +1469,7 @@ function PlanningChat(p: any) {
     </article>
   );
 }
-function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: any) {
+function ConversationBoard({ data, profileActive, onDetail, onReplace, onRemoveConstraint }: any) {
   if (!data)
     return (
       <article className="menu-board glass">
@@ -1459,6 +1478,14 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
             <h2>当前菜单</h2>
             <p>确定合适的菜会尽量保留，只调整真正需要变化的部分</p>
           </div>
+          {profileActive && (
+            <div className="board-head-badges">
+              <span className="head-chip board-profile-chip">
+                <i />
+                我的健康档案已生效
+              </span>
+            </div>
+          )}
         </div>
         <div className="empty-board">
           <Utensils />
@@ -1467,7 +1494,7 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
         </div>
       </article>
     );
-  const balance = data.group_analysis?.dish_balance;
+  const balance = data.meal_analysis?.dish_balance;
   const methods = asList(balance?.cooking_methods)
     .map((value) => asText(value))
     .filter(Boolean)
@@ -1492,7 +1519,15 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
           <h2>当前菜单</h2>
           <p>每道菜都来自真实菜谱，并经过健康与忌口检查</p>
         </div>
-        <span>第 {Number(data.menu_version) || 1} 版</span>
+        <div className="board-head-badges">
+          {profileActive && (
+            <span className="head-chip board-profile-chip">
+              <i />
+              我的健康档案已生效
+            </span>
+          )}
+          <span className="board-version-chip">第 {Number(data.menu_version) || 1} 版</span>
+        </div>
       </div>
       {asList(data.effective_constraints).length > 0 && (
         <section className="friendly-requirements">
@@ -1525,8 +1560,9 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
           </div>
         </section>
       )}
+      <MealIntake plan={data.intake_plan} />
       {balance && (
-        <div className="group-balance">
+        <div className="meal-balance">
           <div>
             <b>{Number(data.participant_count) || 0} 人</b>
             <span>用餐人数</span>
@@ -1556,6 +1592,9 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
         </div>
       )}
       <div className="menu-list product-menu-list">
+        {data.constraint_validation?.max_total_time_minutes > 0 && data.constraint_validation.total_time_passed && (
+          <p className="meal-time-match">整餐预计 {data.constraint_validation.estimated_total_minutes} 分钟，符合 {data.constraint_validation.max_total_time_minutes} 分钟内的要求</p>
+        )}
         {asList(data.current_menu).map((dish: any, index: number) => (
           <article
             className="menu-dish product-menu-dish"
@@ -1564,13 +1603,13 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
           >
             <img
               src={
-                dish.image?.url ||
+                dish.image?.thumbnail_url || dish.image?.url ||
                 "/assets/images/recipes/recipe-placeholder.svg"
               }
-              alt={`${asText(dish?.name)}成品图`}
+              alt={`${asText(dish?.name)}配图`}
             />
             <div>
-              <h3>{asText(dish?.name, "未命名菜品")}</h3>
+              <div className="dish-title-line"><h3>{asText(dish?.name, "未命名菜品")}</h3><DishRequirements labels={dish.matched_requirements}/></div>
               <p>
                 {asText(dish.recommendation_reason) ||
                   joinText(dish?.ingredients)}
@@ -1605,281 +1644,6 @@ function ConversationBoard({ data, onDetail, onReplace, onRemoveConstraint }: an
   );
 }
 
-function Profiles({
-  users,
-  onUpdated,
-  canManage,
-}: {
-  users: User[];
-  onUpdated: (user: User) => void;
-  canManage: boolean;
-}) {
-  const [query, setQuery] = useState(""),
-    [mode, setMode] = useState<"list" | "graph">("list"),
-    [graphRefresh, setGraphRefresh] = useState(0),
-    [editing, setEditing] = useState<any>(null),
-    [profileMessage, setProfileMessage] = useState("");
-  const editorRef = useRef<HTMLFormElement>(null);
-  useEffect(() => {
-    if (!editing) return;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    document.body.classList.add("modal-open");
-    const frame = requestAnimationFrame(() => editorRef.current?.querySelector<HTMLInputElement>("input")?.focus());
-    return () => {
-      cancelAnimationFrame(frame);
-      document.body.classList.remove("modal-open");
-      previousFocus?.focus();
-    };
-  }, [editing?.id]);
-  const closeEditor = () => setEditing(null);
-  const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault(); closeEditor(); return;
-    }
-    if (event.key !== "Tab" || !editorRef.current) return;
-    const controls = Array.from(editorRef.current.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    ));
-    if (!controls.length) return;
-    const first = controls[0], last = controls[controls.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault(); last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault(); first.focus();
-    }
-  };
-  const list = users.filter((user) => JSON.stringify(user).includes(query));
-  const search = () =>
-    mode === "graph" && setGraphRefresh((value) => value + 1);
-  const editProfile = (user: User) =>
-    setEditing({
-      ...user,
-      特殊人群: user.特殊人群.join("、"),
-      过敏食材: user.过敏食材.join("、"),
-      健康需求: user.健康需求.join("、"),
-    });
-  const saveProfile = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const split = (value: string) =>
-      value
-        .split(/[、,，]/)
-        .map((item) => item.trim())
-        .filter(Boolean);
-    const data = {
-      性别: editing.性别,
-      年龄: Number(editing.年龄),
-      BMI: Number(editing.BMI),
-      身高_cm: editing.身高_cm ? Number(editing.身高_cm) : null,
-      体重_kg: editing.体重_kg ? Number(editing.体重_kg) : null,
-      劳动强度: editing.劳动强度 || "",
-      口味偏好: editing.口味偏好 || "",
-      特殊人群: split(editing.特殊人群 || ""),
-      过敏食材: split(editing.过敏食材 || ""),
-      健康需求: split(editing.健康需求 || ""),
-    };
-    try {
-      const updated = await api<User>(`/api/v1/admin/profiles/${editing.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ data }),
-      });
-      onUpdated(updated);
-      setEditing(null);
-      setProfileMessage("健康档案已更新，后续推荐会立即使用新信息");
-      setGraphRefresh((value) => value + 1);
-    } catch (reason) {
-      setProfileMessage(reason instanceof Error ? reason.message : "保存失败");
-    }
-  };
-  return (
-    <>
-      <ViewHead
-        title="用户健康档案"
-        description="在完整档案与 Neo4j 健康关系图谱之间切换，理解身体状态、忌口、目标与体检指标的关联。"
-        badge={
-          mode === "list"
-            ? `${users.length} 份真实档案已载入`
-            : "Neo4j 健康图谱"
-        }
-      />
-      <div
-        className="library-mode"
-        role="group"
-        aria-label="用户健康档案显示模式"
-      >
-        <button
-          className={mode === "list" ? "active" : ""}
-          aria-pressed={mode === "list"}
-          onClick={() => setMode("list")}
-        >
-          <List />
-          档案列表
-        </button>
-        <button
-          className={mode === "graph" ? "active" : ""}
-          aria-pressed={mode === "graph"}
-          onClick={() => {
-            setMode("graph");
-            setGraphRefresh((value) => value + 1);
-          }}
-        >
-          <Network />
-          健康知识图谱
-        </button>
-      </div>
-      <div className="toolbar">
-        <div className="searchbox">
-          <Search />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && search()}
-            placeholder={
-              mode === "list"
-                ? "搜索用户、健康目标或过敏食材"
-                : "输入用户编号、健康状态、目标或过敏食材"
-            }
-          />
-        </div>
-        <button className="filter-btn" onClick={search}>
-          {mode === "graph" ? <Search /> : <SlidersHorizontal />}
-          {mode === "graph" ? "探索图谱" : "实时筛选"}
-        </button>
-        <span className="total-count">共 {users.length} 份</span>
-      </div>
-      {profileMessage && (
-        <div className="gentle-message" role="status">
-          {profileMessage}
-        </div>
-      )}
-      {mode === "list" ? (
-        <div className="profiles-grid">
-          {list.map((user, index) => (
-            <article
-              className="profile glass"
-              key={user.id}
-              style={{ "--delay": `${index * 40}ms` } as React.CSSProperties}
-            >
-              <div className="profile-head">
-                <div>
-                  <span className="profile-avatar">
-                    <img
-                      src={`/assets/images/avatars/user-${String(user.id).padStart(2, "0")}.jpg`}
-                      alt={`用户 ${user.id} 的头像`}
-                      width="48"
-                      height="48"
-                      loading="lazy"
-                    />
-                  </span>
-                  <span>
-                    <h2>
-                      用户 {user.id} · {user.性别}
-                    </h2>
-                    <small>
-                      {user.年龄} 岁 · 身体质量指数 {user.BMI}
-                    </small>
-                  </span>
-                </div>
-                <em>{user.口味偏好 || "家常"}</em>
-              </div>
-              <div className="health-line">
-                <i
-                  style={{ width: `${Math.min(98, 72 + (index % 5) * 5)}%` }}
-                />
-              </div>
-              <div className="profile-data">
-                <div>
-                  <b>{user.BMI}</b>
-                  <span>身体质量指数</span>
-                </div>
-                <div>
-                  <b>{user.特殊人群.length || 0}</b>
-                  <span>健康状态</span>
-                </div>
-                <div>
-                  <b>{user.过敏食材.length || 0}</b>
-                  <span>过敏项</span>
-                </div>
-              </div>
-              <p>
-                特殊：{user.特殊人群.join("、") || "无"}
-                <br />
-                <strong>过敏：{user.过敏食材.join("、") || "无"}</strong>
-                <br />
-                目标：{user.健康需求.join("、") || "均衡饮食"}
-              </p>
-              <button
-                className="profile-edit"
-                onClick={() => editProfile(user)}
-              >
-                <SlidersHorizontal />
-                编辑健康档案
-              </button>
-            </article>
-          ))}
-        </div>
-      ) : (
-        <ProfileKnowledgeGraphPanel query={query} refreshKey={graphRefresh} canManage={canManage} />
-      )}
-      {editing && createPortal(
-        <div
-          className="editor-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="profile-editor-title"
-          onKeyDown={handleEditorKeyDown}
-          onMouseDown={(event) =>
-            event.target === event.currentTarget && closeEditor()
-          }
-        >
-          <form ref={editorRef} className="profile-editor product-card" onSubmit={saveProfile}>
-            <button
-              type="button"
-              className="modal-close"
-              onClick={closeEditor}
-              aria-label="关闭"
-            >
-              <X />
-            </button>
-            <h2 id="profile-editor-title">编辑用户 {editing.id} 的健康档案</h2>
-            <div className="editor-fields">
-              {[
-                ["性别", "性别", "text"],
-                ["年龄", "年龄", "number"],
-                ["BMI", "身体质量指数", "number"],
-                ["身高_cm", "身高（厘米）", "number"],
-                ["体重_kg", "体重（千克）", "number"],
-                ["劳动强度", "劳动强度", "text"],
-                ["口味偏好", "口味偏好", "text"],
-                ["特殊人群", "健康状态（顿号分隔）", "text"],
-                ["过敏食材", "过敏食材（顿号分隔）", "text"],
-                ["健康需求", "健康目标（顿号分隔）", "text"],
-              ].map(([field, label, type]) => (
-                <label key={field}>
-                  <span>{label}</span>
-                  <input
-                    type={type}
-                    step={field === "BMI" ? "0.1" : undefined}
-                    value={editing[field] ?? ""}
-                    onChange={(event) =>
-                      setEditing({ ...editing, [field]: event.target.value })
-                    }
-                  />
-                </label>
-              ))}
-            </div>
-            <footer>
-              <button type="button" onClick={closeEditor}>
-                取消
-              </button>
-              <button>保存档案</button>
-            </footer>
-          </form>
-        </div>,
-        document.body,
-      )}
-    </>
-  );
-}
 const graphTypeLabels: Record<GraphNodeType, string> = {
   recipe: "菜谱",
   ingredient: "食材",
@@ -2420,46 +2184,38 @@ function KnowledgeGraphPanel({
   const [status, setStatus] = useState<any>(),
     [data, setData] = useState<GraphPayload>(),
     [loading, setLoading] = useState(true),
-    [syncing, setSyncing] = useState(false),
     [error, setError] = useState(""),
     [selectedId, setSelectedId] = useState(""),
     [relation, setRelation] = useState("ALL");
-  const load = async () => {
+  const load = async (signal?:AbortSignal) => {
     setLoading(true);
     setError("");
     try {
-      const nextStatus = await api("/api/v1/knowledge-graph/status");
+      const nextStatus = await api("/api/v1/knowledge-graph/status", {signal});
+      if(signal?.aborted) return;
       setStatus(nextStatus);
       if (nextStatus.connected && Number(nextStatus.recipes) > 0) {
         const graph = (await api(
           `/api/v1/knowledge-graph?query=${encodeURIComponent(query)}&recipe_limit=12&edge_limit=88`,
+          {signal},
         )) as GraphPayload;
+        if(signal?.aborted) return;
         setData(graph);
         setSelectedId(
           graph.nodes.find((node) => node.type === "recipe")?.id || "",
         );
       } else setData(undefined);
     } catch (reason: any) {
-      setError(reason.message);
+      if(!signal?.aborted) setError(reason.message);
     } finally {
-      setLoading(false);
+      if(!signal?.aborted) setLoading(false);
     }
   };
   useEffect(() => {
-    void load();
+    const controller=new AbortController();
+    void load(controller.signal);
+    return ()=>controller.abort();
   }, [refreshKey]);
-  const sync = async () => {
-    setSyncing(true);
-    setError("");
-    try {
-      await api("/api/v1/admin/knowledge-graph/sync", { method: "POST" });
-      await load();
-    } catch (reason: any) {
-      setError(reason.message);
-    } finally {
-      setSyncing(false);
-    }
-  };
   if (loading)
     return (
       <div className="graph-loading">
@@ -2468,6 +2224,10 @@ function KnowledgeGraphPanel({
         <span>读取菜谱、食材、标签与烹饪方式关系…</span>
       </div>
     );
+  if(error) return <div className="library-empty glass" role="alert">
+    <Network aria-hidden="true"/><h2>图谱加载失败</h2><p>{error}</p>
+    <button onClick={()=>load()}>重新加载图谱</button>
+  </div>;
   if (!status?.connected || Number(status?.recipes) === 0)
     return (
       <div className="graph-setup glass">
@@ -2486,13 +2246,7 @@ function KnowledgeGraphPanel({
             : "知识图谱暂不可用，请联系系统管理员。")}
         </p>
         <div className="graph-setup-actions">
-          {canManage && status?.connected && (
-            <button className="graph-primary" onClick={sync} disabled={syncing}>
-              {syncing ? <RefreshCw className="spinning" /> : <Database />}
-              {syncing ? "正在同步 2000 道菜谱" : "同步全部菜谱到 Neo4j"}
-            </button>
-          )}
-          <button className="graph-secondary" onClick={load}>
+          <button className="graph-secondary" onClick={()=>load()}>
             <RefreshCw />
             重新检测连接
           </button>
@@ -2605,221 +2359,26 @@ function KnowledgeGraphPanel({
   );
 }
 
-function ProfileKnowledgeGraphPanel({
-  query,
-  refreshKey,
-  canManage,
-}: {
-  query: string;
-  refreshKey: number;
-  canManage: boolean;
-}) {
-  const [status, setStatus] = useState<any>(),
-    [data, setData] = useState<GraphPayload>(),
-    [loading, setLoading] = useState(true),
-    [syncing, setSyncing] = useState(false),
-    [error, setError] = useState(""),
-    [selectedId, setSelectedId] = useState(""),
-    [relation, setRelation] = useState("ALL");
-  const load = async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const nextStatus = await api("/api/v1/knowledge-graph/status");
-      setStatus(nextStatus);
-      if (nextStatus.connected && Number(nextStatus.users) > 0) {
-        const graph = (await api(
-          `/api/v1/knowledge-graph/profiles?query=${encodeURIComponent(query)}&profile_limit=12&edge_limit=96`,
-        )) as GraphPayload;
-        setData(graph);
-        setSelectedId(
-          graph.nodes.find((node) => node.type === "profile")?.id || "",
-        );
-      } else setData(undefined);
-    } catch (reason: any) {
-      setError(reason.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [refreshKey]);
-  const sync = async () => {
-    setSyncing(true);
-    setError("");
-    try {
-      await api("/api/v1/admin/knowledge-graph/sync", { method: "POST" });
-      await load();
-    } catch (reason: any) {
-      setError(reason.message);
-    } finally {
-      setSyncing(false);
-    }
-  };
-  if (loading)
-    return (
-      <div className="graph-loading">
-        <i className="loader" />
-        <b>正在连接 Neo4j</b>
-        <span>读取档案、健康状态、过敏食材、目标与体检指标关系…</span>
-      </div>
-    );
-  if (!status?.connected || Number(status?.users) === 0)
-    return (
-      <div className="graph-setup glass">
-        <div className="graph-setup-icon">
-          <HeartPulse />
-        </div>
-        <span className="eyebrow">Neo4j 健康档案知识图谱</span>
-        <h2>
-          {status?.connected
-            ? "图数据库已连接，等待同步用户档案"
-            : "连接 Neo4j 后探索健康档案关系"}
-        </h2>
-        <p role={error ? "alert" : undefined}>
-          {error || status?.message || (canManage
-            ? "请在服务器完成图数据库连接配置。"
-            : "知识图谱暂不可用，请联系系统管理员。")}
-        </p>
-        <div className="graph-setup-actions">
-          {canManage && status?.connected && (
-            <button className="graph-primary" onClick={sync} disabled={syncing}>
-              {syncing ? <RefreshCw className="spinning" /> : <Database />}
-              {syncing ? "正在同步菜谱与用户档案" : "同步 50 份档案到 Neo4j"}
-            </button>
-          )}
-          <button className="graph-secondary" onClick={load}>
-            <RefreshCw />
-            重新检测连接
-          </button>
-        </div>
-      </div>
-    );
-  if (!data || !data.nodes.length)
-    return (
-      <div className="graph-empty">
-        <Search />
-        <h2>没有找到相关档案关系</h2>
-        <p>可以尝试搜索“用户 3”“高血压”“花生”“补气血”或“清淡”。</p>
-      </div>
-    );
-  const filters = [
-    { key: "ALL", label: "全部关系" },
-    { key: "HAS_STATUS", label: "健康状态" },
-    { key: "ALLERGIC_TO", label: "过敏食材" },
-    { key: "HAS_GOAL", label: "健康目标" },
-    { key: "PREFERS_TASTE", label: "口味偏好" },
-    { key: "HAS_METRIC", label: "体检指标" },
-    { key: "HAS_ATTRIBUTE", label: "档案属性" },
-  ];
-  return (
-    <>
-      <div className="graph-status profile-graph-status">
-        <div>
-          <i />
-          <b>Neo4j 已连接</b>
-          <span>
-            {Number(data.summary.users).toLocaleString()} 份档案 ·{" "}
-            {Number(data.summary.nodes).toLocaleString()} 个全局节点 ·{" "}
-            {Number(data.summary.relationships).toLocaleString()} 条全局关系
-          </span>
-        </div>
-        <span>
-          当前显示 {Number(data.summary.visible_profiles)} 份档案 ·{" "}
-          {Number(data.summary.visible_nodes)} 个节点
-        </span>
-      </div>
-      <div
-        className="graph-filter"
-        role="group"
-        aria-label="用户档案关系类型筛选"
-      >
-        {filters.map((item) => (
-          <button
-            key={item.key}
-            className={relation === item.key ? "active" : ""}
-            aria-pressed={relation === item.key}
-            onClick={() => setRelation(item.key)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-      <div className="graph-workbench profile-graph-workbench">
-        <KnowledgeGraphCanvas
-          data={data}
-          relation={relation}
-          selectedId={selectedId}
-          setSelectedId={setSelectedId}
-        />
-        <GraphDetail
-          data={data}
-          selectedId={selectedId}
-          setSelectedId={setSelectedId}
-        />
-      </div>
-      <div className="graph-legend" aria-label="用户健康图谱节点图例">
-        <span>
-          <i className="profile" />
-          用户档案
-        </span>
-        <span>
-          <i className="health_status" />
-          健康状态
-        </span>
-        <span>
-          <i className="allergen" />
-          过敏食材
-        </span>
-        <span>
-          <i className="health_goal" />
-          健康目标
-        </span>
-        <span>
-          <i className="taste" />
-          口味偏好
-        </span>
-        <span>
-          <i className="metric" />
-          体检指标
-        </span>
-        <small>形状与颜色共同区分类型 · 支持滚轮、拖动和键盘</small>
-      </div>
-      <div className="graph-accessible-list">
-        <h3>当前档案关系列表</h3>
-        {data.nodes
-          .filter((node) => node.type === "profile")
-          .map((node) => (
-            <button key={node.id} onClick={() => setSelectedId(node.id)}>
-              {node.label}
-              <span>
-                {data.edges.filter((edge) => edge.source === node.id).length}{" "}
-                条关系
-              </span>
-            </button>
-          ))}
-      </div>
-    </>
-  );
-}
-
 function RecipeLibrary(p: any) {
-  const openInGraph = sessionStorage.getItem("fotile-open-recipe-graph") === "1";
   const total = Number(p.total) || 0,
-    pages = Math.ceil(total / PAGE_SIZE),
-    [mode, setMode] = useState<"list" | "graph">(openInGraph ? "graph" : "list"),
-    [graphRefresh, setGraphRefresh] = useState(openInGraph ? 1 : 0);
-  useEffect(() => { sessionStorage.removeItem("fotile-open-recipe-graph"); }, []);
+    pages = Math.ceil(total / RECIPE_PAGE_SIZE),
+    [mode, setMode] = useState<"list" | "graph">("list"),
+    [graphSearch,setGraphSearch] = useState({query:"", revision:0});
+  const toolbar=useRef<HTMLFormElement>(null);
+  const explore=(query:string)=>setGraphSearch(current=>({query:query.trim(),revision:current.revision+1}));
+  useEffect(()=>{
+    if(p.graphTarget) { setMode("graph"); explore(p.graphTarget.query); }
+  },[p.graphTarget]);
   const search = () =>
-    mode === "list" ? p.search() : setGraphRefresh((value) => value + 1);
+    mode === "list" ? p.search(p.query) : explore(p.query);
+  const pageTo=(page:number)=>{
+    p.setPage(page);
+    toolbar.current?.scrollIntoView({block:"start",behavior:"instant"});
+  };
   return (
     <>
-      <ViewHead
-        title="真实菜谱知识库"
-        description="浏览完整菜谱，或切换到关系图谱探索菜品、食材和烹饪方式。"
-        badge={mode === "list" ? "全部原始菜谱完整保留" : "菜谱关系图谱"}
-      />
+      <header className="catalog-heading">
+      <h1>菜谱知识库</h1>
       <div
         className="library-mode"
         role="group"
@@ -2828,7 +2387,7 @@ function RecipeLibrary(p: any) {
         <button
           className={mode === "list" ? "active" : ""}
           aria-pressed={mode === "list"}
-          onClick={() => setMode("list")}
+          onClick={() => {setMode("list"); p.setQuery(p.appliedQuery);}}
         >
           <List />
           菜谱列表
@@ -2838,20 +2397,21 @@ function RecipeLibrary(p: any) {
           aria-pressed={mode === "graph"}
           onClick={() => {
             setMode("graph");
-            setGraphRefresh((value) => value + 1);
+            explore(p.query);
           }}
         >
           <Network />
           知识图谱
         </button>
       </div>
-      <div className="toolbar">
+      </header>
+      <form ref={toolbar} className="toolbar recipe-toolbar" role="search" aria-label="搜索菜谱知识库" onSubmit={event=>{event.preventDefault();search();}}>
         <div className="searchbox">
           <Search />
           <input
             value={asText(p.query)}
             onChange={(e) => p.setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && search()}
+            aria-label={mode === "list" ? "搜索菜名、食材或标签" : "搜索图谱中的菜名或食材"}
             placeholder={
               mode === "list"
                 ? "搜索菜名、食材或标签"
@@ -2859,28 +2419,37 @@ function RecipeLibrary(p: any) {
             }
           />
         </div>
-        <button className="filter-btn" onClick={search}>
+        <button type="submit" className="filter-btn">
           <Search />
           {mode === "list" ? "搜索" : "探索图谱"}
         </button>
-        <span className="total-count">共 {total.toLocaleString()} 道</span>
-      </div>
+        {mode==="list" && !p.error && !p.loading && <span className="total-count" role="status">{p.appliedQuery ? "找到" : "共"} {total.toLocaleString()} 道</span>}
+      </form>
       {mode === "list" ? (
         <>
           {p.loading ? (
-            <div className="catalog-loading">
+            <div className="catalog-loading" role="status">
               <i className="loader" />
               <span>正在查找菜谱…</span>
             </div>
+          ) : p.error || !total ? (
+            <div className="library-empty glass" role={p.error ? "alert" : "status"}>
+              <Search aria-hidden="true"/>
+              <h2>{p.error ? "菜谱加载失败" : "没有找到相关菜谱"}</h2>
+              <p>{p.error || (p.appliedQuery ? `试试其他菜名或食材，或清除“${p.appliedQuery}”查看全部菜谱。` : "菜谱库暂时还没有内容。")}</p>
+              {(p.error || p.appliedQuery) && <button onClick={()=>{
+                const query=p.error ? p.appliedQuery : ""; p.setQuery(query); p.search(query);
+              }}>{p.error ? "重新加载" : "查看全部菜谱"}</button>}
+            </div>
           ) : (
-            <div className="recipe-grid">
+            <div className="recipe-grid recipe-list-grid">
               {asList(p.recipes).map((r: any, i: number) => (
                 <article
                   className="library-card glass"
                   key={asText(r?.recipe_id, String(i))}
                   style={
                     {
-                      "--delay": `${i * 35}ms`,
+                      "--delay": `${Math.min(i, 7) * 25}ms`,
                       "--tone": [`#164d40`, `#6a4228`, `#305b3c`, `#4f695d`][
                         i % 4
                       ],
@@ -2890,39 +2459,31 @@ function RecipeLibrary(p: any) {
                   <div className="dish-visual recipe-photo">
                     <img
                       src={
-                        r.image?.url ||
+                        r.image?.thumbnail_url || r.image?.url ||
                         "/assets/images/recipes/recipe-placeholder.svg"
                       }
-                      alt={`${asText(r?.name)} 菜品图片`}
+                      alt=""
+                      decoding="async"
+                      onError={event=>{
+                        const fallback="/assets/images/recipes/recipe-placeholder.svg";
+                        if(event.currentTarget.getAttribute("src") !== fallback) event.currentTarget.src=fallback;
+                      }}
                       width="362"
                       height="362"
                       loading="lazy"
                     />
-                    <em>{Number(r?.estimated_minutes) || 0} 分钟</em>
+                    {r.image?.kind === "illustration" && <span className="recipe-image-label">成品示意图</span>}
+                    {Number(r.estimated_minutes)>0 && <em><Clock3 aria-hidden="true"/>{r.estimated_minutes} 分钟</em>}
                   </div>
                   <div className="library-body">
                     <h2>{asText(r?.name, "未命名菜品")}</h2>
-                    <p>{asText(r.description) || joinText(r?.ingredients)}</p>
-                    <div className="library-readiness">
-                      <i
-                        style={{
-                          width: `${Math.round(Number(r.ingredient_readiness?.completion_ratio || 0) * 100)}%`,
-                        }}
-                      />
-                      <span>
-                        {r.ingredient_readiness?.summary ||
-                          "登录后查看食材准备情况"}
-                      </span>
-                    </div>
+                    <p>{[joinText(r.cooking_methods),joinText(r.taste_tags),joinText(r.meal_types)].filter(Boolean).join(" · ") || asText(r.description) || joinText(r.ingredients)}</p>
                     <footer>
-                      <span>
-                        来源行{" "}
-                        {r?.provenance?.source_row ??
-                          r.source?.source_row ??
-                          "—"}
-                      </span>
-                      <button onClick={() => p.onDetail?.(r.recipe_id)}>
-                        查看详情
+                      {r.ingredient_readiness?.summary && <span className="library-readiness">
+                        <Refrigerator aria-hidden="true"/>{r.ingredient_readiness.summary}
+                      </span>}
+                      <button onClick={() => p.onDetail(r.recipe_id)} aria-label={`查看详情：${asText(r.name)}`}>
+                        查看详情 <ChevronRight aria-hidden="true"/>
                       </button>
                     </footer>
                   </div>
@@ -2930,30 +2491,33 @@ function RecipeLibrary(p: any) {
               ))}
             </div>
           )}
-          <div className="pagination">
+          {pages>1 && !p.loading && !p.error && <nav className="pagination" aria-label="菜谱分页">
             <button
               disabled={p.page <= 1}
-              onClick={() => p.setPage(p.page - 1)}
+              onClick={() => pageTo(p.page - 1)}
               aria-label="上一页"
             >
               <ChevronLeft />
             </button>
             <span>
-              第 <b>{p.page}</b> / {pages || 1} 页
+              第 <select value={p.page} aria-label="跳至菜谱页" onChange={event=>pageTo(Number(event.target.value))}>
+                {Array.from({length:pages},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}
+              </select> / {pages} 页
             </span>
             <button
               disabled={p.page >= pages}
-              onClick={() => p.setPage(p.page + 1)}
+              onClick={() => pageTo(p.page + 1)}
               aria-label="下一页"
             >
               <ChevronRight />
             </button>
-          </div>
+          </nav>}
         </>
       ) : (
         <KnowledgeGraphPanel
-          query={asText(p.query)}
-          refreshKey={graphRefresh}
+          key={graphSearch.revision}
+          query={graphSearch.query}
+          refreshKey={graphSearch.revision}
           canManage={Boolean(p.canManage)}
           onDetail={p.onDetail}
         />
@@ -2970,268 +2534,175 @@ function radarPoints(values: (number | null)[]) {
     })
     .join(" ");
 }
-function Evaluation({ data }: any) {
-  if (!data)
+type FailedDialogueCase = {
+  case_id: string | number;
+  turns: { turn: number; reasons: string[] }[];
+};
+
+const reviewReasons: Record<string, string> = {
+  "主食蛋白质蔬菜结构": "主食、蛋白质来源和蔬菜的搭配未满足餐盘结构要求",
+  "成员口味覆盖": "菜单未覆盖全部成员的口味要求",
+};
+
+function Evaluation({ data, error, onRetry }: { data: any; error: string; onRetry: () => void }) {
+  const description = "查看家庭膳食规划的测试范围、逐轮结果和响应时间。";
+  if (error || !data || data.status === "not_run") {
+    const loading = !error && !data;
     return (
-      <div className="catalog-loading">
-        <i className="loader" />
-        <span>正在读取最新评测报告…</span>
-      </div>
+      <>
+        <ViewHead title="可信评测中心" description={description} />
+        <div className="glass evaluation-state" role={error ? "alert" : "status"}>
+          {loading && <i className="loader" />}
+          <strong>{error ? "评测报告读取失败" : loading ? "正在读取最新评测报告…" : "尚无评测报告"}</strong>
+          {error && <p>{error}</p>}
+          {!loading && <button type="button" onClick={onRetry}><RefreshCw size={16} />重新读取</button>}
+        </div>
+      </>
     );
-  const safety = toPercent(data.safety?.hard_constraint_satisfaction_rate),
-    auth = toPercent(data.recipe_authenticity_rate),
-    coverage = toPercent(data.multi_user?.user_coverage),
-    conflict = toPercent(data.conversation?.conflict_detection_rate);
-  const dialogue = [
-    toPercent(data.conversation?.constraint_retention_rate),
-    toPercent(data.conversation?.context_consistency),
-    toPercent(data.conversation?.minimal_change_score),
-  ].filter((x): x is number => x !== null);
-  const dialogueScore = dialogue.length
-      ? dialogue.reduce((sum, value) => sum + value, 0) / dialogue.length
-      : null,
-    completeness = dataCompleteness(data);
-  const nutrition = toPercent(
-    data.nutrition?.average_structure_score ??
-      data.nutrition?.balanced_menu_rate,
-  );
-  const externalMeasured = data.performance_ms?.external_llm?.measured === true;
-  const performance = toPercent(
-    data.performance_ms?.radar_score ?? data.performance_ms?.application_score,
-  );
-  const score = observedScore(data),
-    missing =
-      Number(data.data_quality?.missing_ingredients || 0) +
-      Number(data.data_quality?.missing_steps || 0) +
-      Number(data.data_quality?.missing_label || 0);
-  const allergenCount = Number(data.safety?.allergen_violation_count || 0),
-    tabooCount = Number(data.safety?.taboo_violation_count || 0),
-    exceptionCount = Number(data.safety?.exceptions || 0);
-  const conflictMetrics = data.conversation?.conflict_detection || {},
-    statusTitle =
-      score === null
-        ? "等待可用评测数据"
-        : score >= 90
-          ? "已测项目整体表现良好"
-          : score >= 70
-            ? "已测项目存在可优化项"
-            : "已测项目需要重点改进";
-  const reportBadge = data.generated_at
-    ? `报告 ${new Date(data.generated_at).toLocaleString("zh-CN")}`
-    : "已读取最新报告";
-  const multiScore =
-    coverage === null
-      ? null
-      : (coverage + (toPercent(data.multi_user?.taste_diversity) ?? coverage)) /
-        2;
+  }
+  const competition = data.competition ?? {}, quality = data.data_quality ?? {};
+  const safety = data.safety ?? {}, dialogue = data.conversation ?? {}, meal = data.nutrition ?? {};
+  const intakeStudy = data.nutrition_acceptance;
+  const intakeResults = intakeStudy?.summary?.nutrition_requested;
+  const timing = data.performance_ms ?? {}, external = timing.external_llm ?? {};
+  const conflicts = dialogue.conflict_detection ?? {};
+  const percent = (value: unknown) => {
+    const num = toPercent(value);
+    return num === null ? "未测" : `${Number(num.toFixed(2))}%`;
+  };
+  const elapsed = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)} ms` : "未测";
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : "—";
+  const pair = (passed: unknown, total: unknown) => `${count(passed)} / ${count(total)}`;
+  const officialTotal = competition.official_cases ?? quality.dialog_cases;
+  const failed: FailedDialogueCase[] | null = Array.isArray(competition.official_failed_cases)
+    ? competition.official_failed_cases : null;
+  const externalMeasured = external.measured === true;
+  const source = timing.radar_score_source;
+  // 测评中心统一显示 Qwen，不再区分具体模型版本与历史报告里的 DeepSeek 标记
+  const measuredEngine = "Qwen";
+  const performanceLabel = source === "EXTERNAL_QWEN" || source === "EXTERNAL_DEEPSEEK" ? `${measuredEngine}性能`
+    : source === "LOCAL_APPLICATION" ? "本地性能" : "性能";
+  const performanceScore = toPercent(timing.radar_score ?? timing.application_score);
+  const coverage = toPercent(data.household?.user_coverage);
+  const mean = (values: (number | null)[]) => {
+    const present = values.filter((v): v is number => v !== null);
+    return present.length ? present.reduce((a, b) => a + b, 0) / present.length : null;
+  };
+  const nutrition = toPercent(meal.average_structure_score);
+  const balanced = typeof meal.menus_evaluated === "number" && typeof meal.balanced_menu_rate === "number"
+    ? Math.round(meal.menus_evaluated * meal.balanced_menu_rate) : null;
+  const radarLabels = ["安全", "真实性", "家庭共餐", "营养结构", "对话", performanceLabel];
   const radarValues = [
-    safety,
-    auth,
-    multiScore,
-    nutrition,
-    dialogueScore,
-    performance,
+    toPercent(safety.hard_constraint_satisfaction_rate), toPercent(data.recipe_authenticity_rate),
+    mean([coverage, toPercent(data.household?.taste_diversity)]), nutrition,
+    mean([dialogue.constraint_retention_rate, dialogue.context_consistency, dialogue.minimal_change_score].map(toPercent)),
+    performanceScore,
   ];
-  const radarLabels = [
-    "安全",
-    "真实性",
-    "多人",
-    "营养结构",
-    "对话",
-    "本地性能",
-  ];
-  const radarSummary = radarLabels
-    .map(
-      (label, index) =>
-        `${label} ${radarValues[index] === null ? "未测" : `${radarValues[index]!.toFixed(1)}%`}`,
-    )
-    .join("，");
+  const date = new Date(data.generated_at);
+  const badge = data.generated_at && Number.isFinite(date.getTime())
+    ? `北京时间 ${date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}` : undefined;
+  const score = observedScore(data);
   return (
-    <>
-      <ViewHead
-        title="可信评测中心"
-        description="全部数值直接来自最近一次评测报告；没有实际测量的数据明确显示为未测。"
-        badge={reportBadge}
-      />
+    <section className="evaluation-report">
+      <ViewHead title="可信评测中心" description={description} badge={badge} />
       <article className="eval-hero glass">
         <div>
-          <h2>{statusTitle}</h2>
-          <p>
-            该分数是当前已测指标的算术均值，不是预设分数，也不等同于组委会最终得分。营养只评价可审计的餐盘结构，不伪造营养素数值。
-          </p>
+          <h2>家庭膳食规划评测</h2>
+          <p>本次评测使用 {count(quality.total_recipes)} 道菜谱和 {count(competition.profiles_loaded ?? quality.users)} 份测试档案。综合分取已测指标的算术均值。</p>
         </div>
-        <div>
-          <strong>{score ?? "—"}</strong>
-          <span>
-            / 100
-            <br />
-            已测指标均值
-          </span>
-        </div>
+        <div><strong>{score ?? "—"}</strong><span>/ 100<br />已测指标均值</span></div>
       </article>
+
       <div className="eval-grid">
-        <article className="metric-panel glass">
-          <div className="panel-head">
-            <div>
-              <h2>核心评测指标</h2>
-              <small>真实值、低分项和未测项同时展示</small>
-            </div>
-          </div>
-          <Metric label="硬约束满足率" value={safety} />
-          <Metric label="菜谱真实性" value={auth} />
-          <Metric
-            label="正式对话通过率"
-            value={toPercent(data.competition?.official_dialog_pass_rate)}
-          />
-          <Metric
-            label="扩展变体通过率"
-            value={toPercent(data.competition?.extended_dialog_pass_rate)}
-          />
-          <Metric label="冲突检测准确率" value={conflict} />
-          <Metric label="用户覆盖率" value={coverage} />
-          <Metric label="营养结构得分" value={nutrition} />
-          <Metric label="性能综合得分" value={performance} />
-          <Metric label="数据字段完整度" value={completeness} />
+        <article className="metric-panel glass evaluation-dialogue">
+          <div className="panel-head"><h2>正式对话复盘</h2><span className="evaluation-badge">{percent(competition.official_dialog_pass_rate)} 通过</span></div>
+          <p className="evaluation-tally"><b>{pair(competition.official_passed, officialTotal)}</b> 组通过 <span>共 {count(competition.official_turns)} 轮</span></p>
+          <p className="evaluation-source">{competition.official_scope || "正式对话用例逐轮检查菜单与约束"}。一组内每轮都通过才计为通过。</p>
+          {failed && failed.length > 0 && (
+            <>
+              <h3>未通过的 {failed.length} 组对话</h3>
+              <ul className="evaluation-cases">{failed.map((item) => (
+                <li key={item.case_id}>
+                  <b>用例 {item.case_id}</b>
+                  <ul>{item.turns.map((turn) => (
+                    <li key={turn.turn}><strong>第 {turn.turn} 轮</strong><span>{turn.reasons.map((r) => reviewReasons[r] || r).join("、")}</span></li>
+                  ))}</ul>
+                </li>
+              ))}</ul>
+            </>
+          )}
+          {failed?.length === 0 && <p className="evaluation-source">全部用例均已通过。</p>}
+          {!failed && <p className="evaluation-source">本次报告未记录逐轮失败明细。</p>}
         </article>
+
         <article className="metric-panel glass">
-          <div className="panel-head">
-            <div>
-              <h2>数据质量实况</h2>
-              <small>缺失、重复与有效记录均如实保留</small>
-            </div>
-          </div>
-          <div className="eval-stats">
-            <Stat
-              label="菜谱总量"
-              value={data.data_quality?.total_recipes ?? "—"}
-              detail={`字段缺失 ${missing} 项`}
-              icon={<BookOpen />}
-            />
-            <Stat
-              label="正式对话"
-              value={data.data_quality?.dialog_cases ?? "—"}
-              detail={`${data.competition?.official_turns ?? "—"} 个交互轮次`}
-              icon={<MessageSquare />}
-            />
-            <Stat
-              label="营养结构菜单"
-              value={data.nutrition?.menus_evaluated ?? "—"}
-              detail={`均衡率 ${nutrition === null ? "未测" : `${(toPercent(data.nutrition?.balanced_menu_rate) ?? 0).toFixed(1)}%`}`}
-              icon={<Utensils />}
-            />
-            <Stat
-              label="伪造营养数值"
-              value={data.nutrition?.fabricated_numeric_values ?? "—"}
-              detail="定量营养素仍明确标注未测"
-              icon={<ShieldCheck />}
-            />
-          </div>
+          <div className="panel-head"><h2>评测样本</h2></div>
+          <dl className="evaluation-facts">
+            <div><dt>扩展指令变体</dt><dd><b>{pair(competition.extended_passed, competition.extended_cases)} 条通过</b><p>{competition.extended_scope || "检查扩展指令的解析结果"}</p></dd></div>
+            <div><dt>独立冲突测试</dt><dd><b>{count(conflicts.cases)} 组 · 准确率 {percent(conflicts.accuracy)}</b><p>{count(conflicts.positive_cases)} 组存在冲突，{count(conflicts.negative_cases)} 组无冲突</p></dd></div>
+            <div><dt>档案安全扫描</dt><dd><b>{count(competition.profile_sweep)} 份 · 满足率 {percent(safety.hard_constraint_satisfaction_rate)}</b><p>过敏违规 {count(safety.allergen_violation_count)} 项，忌口违规 {count(safety.taboo_violation_count)} 项，执行异常 {count(safety.exceptions)} 项</p></dd></div>
+            <div><dt>家庭共餐</dt><dd><b>成员覆盖率 {percent(data.household?.user_coverage)}</b><p>使用测试档案组成的四口之家，检查同一桌晚餐能否覆盖每位成员。</p></dd></div>
+            <div><dt>菜谱来源数据</dt><dd><b>{count(quality.total_recipes)} 道 · {count(quality.unique_names)} 个菜名</b><p>{count(quality.missing_ingredients)} 条缺食材，{count(quality.missing_steps)} 条缺步骤，{count(quality.missing_label)} 条缺标签</p></dd></div>
+          </dl>
         </article>
+
         <article className="metric-panel glass">
-          <div className="panel-head">
-            <div>
-              <h2>安全与测量状态</h2>
-              <small>本地性能与外部模型网络性能分开报告</small>
-            </div>
-          </div>
-          <div className="audit-list">
-            <Audit
-              title="冲突真值集"
-              detail={`${conflictMetrics.cases ?? 0} 组：${conflictMetrics.positive_cases ?? 0} 组冲突 / ${conflictMetrics.negative_cases ?? 0} 组非冲突；精确率 ${toPercent(conflictMetrics.precision)?.toFixed(1) ?? "未测"}%，召回率 ${toPercent(conflictMetrics.recall)?.toFixed(1) ?? "未测"}%`}
-              status={conflict === null ? "未测" : "已测"}
-            />
-            <Audit
-              title="营养结构评测"
-              detail={`${data.nutrition?.menus_evaluated ?? 0} 套菜单；主食、蛋白质来源和蔬菜三类覆盖得分 ${nutrition?.toFixed(1) ?? "未测"}%`}
-              status={nutrition === null ? "未测" : "已测"}
-            />
-            <Audit
-              title="本地应用性能"
-              detail={`${data.performance_ms?.sample_count ?? 0} 次实测；单轮 p95 ${Number(data.performance_ms?.application?.p95 || 0).toFixed(1)} ms，多轮均值 ${Number(data.performance_ms?.multi_turn_average || 0).toFixed(1)} ms`}
-              status={data.performance_ms?.measured ? "已测" : "未测"}
-            />
-            <Audit
-              title="过敏原与忌口"
-              detail={`${allergenCount + tabooCount} 项违规 · ${data.data_quality?.users ?? 0} 份档案参与扫描`}
-              status={allergenCount + tabooCount === 0 ? "通过" : "发现问题"}
-            />
-            <Audit
-              title="评测运行异常"
-              detail={`${exceptionCount} 项异常`}
-              status={exceptionCount === 0 ? "通过" : "发现问题"}
-            />
-            <Audit
-              title="外部大模型性能"
-              detail={
-                externalMeasured
-                  ? `真实 Qwen ${asText(data.performance_ms?.external_llm?.model, "模型")}：首 Token p95 ${Number(data.performance_ms?.external_llm?.ttft_ms?.p95 || 0).toFixed(1)} ms，端到端 p95 ${Number(data.performance_ms?.external_llm?.end_to_end_ms?.p95 || 0).toFixed(1)} ms`
-                  : asText(
-                      data.performance_ms?.external_llm?.reason,
-                      "真实 API 性能未测",
-                    )
-              }
-              status={externalMeasured ? "已测" : "未测"}
-            />
-          </div>
+          <div className="panel-head"><h2>均衡餐盘</h2><span className="evaluation-badge">{percent(meal.balanced_menu_rate)} 达标</span></div>
+          <p className="evaluation-tally"><b>{pair(balanced, meal.menus_evaluated)}</b> 套达标</p>
+          <p className="evaluation-source">汇总个人推荐、正式对话和家庭共餐菜单。逐套检查主食、蛋白质来源与蔬菜的搭配。</p>
+          <Metric label="主食覆盖率" value={toPercent(meal.category_coverage?.staple)} />
+          <Metric label="蛋白质来源覆盖率" value={toPercent(meal.category_coverage?.protein)} />
+          <Metric label="蔬菜覆盖率" value={toPercent(meal.category_coverage?.vegetable)} />
+          <Metric label="平均结构得分" value={nutrition} />
+          {intakeResults ? <div className="evaluation-note">
+            <b>个人营养定量专项</b>
+            <p>{String(intakeStudy.generated_at).slice(0, 10)} · {intakeResults.menus} 份档案，同一条营养均衡晚餐需求</p>
+            <p>完整估算 {intakeResults.intake_status.complete ?? 0} 餐，可计算目标偏差 {intakeResults.evaluable_targets} 餐，其中 {intakeResults.within_all_assessed_ranges} 餐各项均在参考范围内。</p>
+            {intakeStudy.protocol?.summary && <p>正式接口用固定晚餐意图完成 {intakeStudy.protocol.attempts} 次复测，{intakeStudy.protocol.summary.intake_status.complete ?? 0} 餐可完整估算，{intakeStudy.protocol.summary.evaluable_targets} 餐可比较个人目标。</p>}
+          </div> : meal.quantitative_available === false && <p className="evaluation-note">{meal.quantitative_reason || "本次仅评价餐盘结构。"}</p>}
+        </article>
+
+        <article className="metric-panel glass">
+          <div className="panel-head"><h2>响应性能</h2><span className="evaluation-badge">{performanceLabel}计分</span></div>
+          <dl className="evaluation-facts">
+            <div><dt>本地应用</dt><dd><b>{timing.measured ? count(timing.sample_count) + " 次测量" : "未测"}</b><p>个人推荐单轮 P95 为 {elapsed(timing.application?.p95)}，正式对话每轮平均 {elapsed(timing.multi_turn_average)}。</p></dd></div>
+            <div><dt>{externalMeasured ? measuredEngine : "模型"}流式响应</dt><dd><b>{externalMeasured ? `${count(external.sample_count)} 次请求` : "未测"}</b><p>{externalMeasured ? `${measuredEngine} · 首个 Token 的 P95 为 ${elapsed(external.ttft_ms?.p95)}。` : external.reason || "本次报告未记录外部模型测量。"}</p></dd></div>
+            {externalMeasured && <div><dt>{measuredEngine}规划会话</dt><dd><b>{count(external.sample_count)} 轮对话</b><p>{measuredEngine} · 从请求到完成规划的 P95 为 {elapsed(external.end_to_end_ms?.p95)}，平均 {elapsed(external.end_to_end_ms?.avg)}。</p></dd></div>}
+          </dl>
+          <p className="evaluation-note">{externalMeasured ? `性能得分汇总${measuredEngine}流式首 Token 的 P95、规划会话端到端 P95 及平均耗时。` : source === "LOCAL_APPLICATION" ? "性能得分来自本地单轮推荐的 P95 和本地对话每轮平均耗时。" : "本次报告未单列性能得分来源。"}</p>
+        </article>
+
+        <article className="metric-panel glass">
+          <div className="panel-head"><h2>核心评测指标</h2></div>
+          <Metric label="硬约束满足率" value={radarValues[0]} />
+          <Metric label="菜谱真实性" value={radarValues[1]} />
+          <Metric label="正式对话通过率" value={toPercent(competition.official_dialog_pass_rate)} />
+          <Metric label="扩展指令通过率" value={toPercent(competition.extended_dialog_pass_rate)} />
+          <Metric label="冲突检测准确率" value={toPercent(conflicts.accuracy ?? dialogue.conflict_detection_rate)} />
+          <Metric label="家庭成员覆盖率" value={coverage} />
+          <Metric label="数据字段完整度" value={dataCompleteness(data)} />
         </article>
         <article className="metric-panel glass radar-panel">
-          <div className="panel-head">
-            <div>
-              <h2>能力雷达</h2>
-              <small>图形与下方精确值来自同一份评测报告</small>
-            </div>
-          </div>
-          <svg
-            viewBox="0 0 260 240"
-            className="radar"
-            aria-label={`系统能力雷达图：${radarSummary}`}
-          >
+          <div className="panel-head"><h2>能力雷达</h2></div>
+          <svg viewBox="0 0 260 240" className="radar" role="img" aria-label="六项能力雷达图，具体指标列于图下">
             <g transform="translate(130 118)">
               <polygon points="0,-90 78,-45 78,45 0,90 -78,45 -78,-45" />
               <polygon points="0,-60 52,-30 52,30 0,60 -52,30 -52,-30" />
               <path d="M0-90V90M-78-45 78 45M78-45-78 45" />
-              <polygon
-                className="radar-shape"
-                points={radarPoints(radarValues)}
-              />
-              <text x="0" y="-103" textAnchor="middle">
-                安全
-              </text>
-              <text x="88" y="-47">
-                真实性
-              </text>
-              <text x="88" y="52">
-                多人
-              </text>
-              <text x="0" y="108" textAnchor="middle">
-                营养
-              </text>
-              <text x="-112" y="52">
-                对话
-              </text>
-              <text x="-110" y="-47">
-                性能
-              </text>
+              {radarValues.every((v) => v !== null) && <polygon className="radar-shape" points={radarPoints(radarValues)} />}
+              <text x="0" y="-103" textAnchor="middle">安全</text><text x="88" y="-47">真实性</text>
+              <text x="88" y="52">家庭共餐</text><text x="0" y="108" textAnchor="middle">营养</text>
+              <text x="-112" y="52">对话</text><text x="-110" y="-47">性能</text>
             </g>
           </svg>
-          <div className="radar-values">
-            {radarLabels.map((label, index) => (
-              <span key={label}>
-                <b>{label}</b>
-                {radarValues[index] === null
-                  ? "未测"
-                  : `${radarValues[index]!.toFixed(1)}%`}
-              </span>
-            ))}
-          </div>
-          <div className="radar-note">
-            {externalMeasured
-              ? "性能得分采用真实 Qwen 流式首 Token 与端到端实测。"
-              : "外部模型未测时，性能得分退回本地应用链路，并明确标注来源。"}
-          </div>
+          <div className="radar-values">{radarLabels.map((label, index) => (
+            <span key={label}><b>{label}</b>{radarValues[index] === null ? "未测" : `${radarValues[index]!.toFixed(1)}%`}</span>
+          ))}</div>
+          <p className="evaluation-source">家庭共餐取成员覆盖与口味多样性均值。对话取约束保留、上下文一致与最小改动三项均值。</p>
         </article>
       </div>
-    </>
+    </section>
   );
 }
 function Metric({ label, value }: { label: string; value: number | null }) {
@@ -3246,29 +2717,6 @@ function Metric({ label, value }: { label: string; value: number | null }) {
     </div>
   );
 }
-function Audit({
-  title,
-  detail,
-  status,
-}: {
-  title: string;
-  detail: string;
-  status: "通过" | "发现问题" | "已测" | "未测";
-}) {
-  return (
-    <div
-      className={`audit ${status === "发现问题" ? "warning" : status === "未测" ? "unmeasured" : ""}`}
-    >
-      <i>
-        <Check />
-      </i>
-      <div>
-        <b>{title}</b>
-        <p>{detail}</p>
-      </div>
-      <time>{status}</time>
-    </div>
-  );
-}
 
+document.getElementById("boot-hint")?.remove();
 createRoot(document.getElementById("root")!).render(<App />);

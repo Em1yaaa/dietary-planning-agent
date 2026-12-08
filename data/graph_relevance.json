@@ -1,0 +1,435 @@
+{
+ "method": "graph co-occurrence + rule weighting + min-max normalization",
+ "lambda": 1.2,
+ "recipes": 2000,
+ "conditions": {
+  "GLUCOSE_CONTROL": {
+   "label": "糖尿病 / 血糖关注",
+   "rule": "成人糖尿病食养指南（2023 年版）",
+   "top": [
+    {
+     "recipe_id": "6d5dc942932f428458b8",
+     "name": "鱼干虾干蒸豆腐",
+     "score": 1.0,
+     "matched_prefer": [
+      "鱼",
+      "虾",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "7af93e51dfd38933c2ef",
+     "name": "日式味增汤",
+     "score": 0.9502,
+     "matched_prefer": [
+      "鱼",
+      "虾",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "0439db4712d7d4b970ee",
+     "name": "虾仁豆腐蒸水蛋",
+     "score": 0.9502,
+     "matched_prefer": [
+      "鱼",
+      "虾",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "d110094b3431c9d1286a",
+     "name": "鳕鱼豆腐汤",
+     "score": 0.9408,
+     "matched_prefer": [
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "473d15d3cb1e461cfed3",
+     "name": "金银蒜蒸鸡胸肉",
+     "score": 0.9338,
+     "matched_prefer": [
+      "鱼",
+      "鸡胸"
+     ],
+     "matched_reduce": []
+    }
+   ],
+   "bottom": [
+    {
+     "recipe_id": "43f6a926c57d69c1d24d",
+     "name": "古典巧克力蛋糕",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "糖",
+      "甜",
+      "蛋糕",
+      "奶油",
+      "黄油",
+      "奶油"
+     ]
+    },
+    {
+     "recipe_id": "cff0dc06b839bf07e05b",
+     "name": "大理石重乳酪蛋糕",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "糖",
+      "甜",
+      "蛋糕",
+      "奶油",
+      "黄油",
+      "奶油"
+     ]
+    },
+    {
+     "recipe_id": "9d4d3aca1bad19867512",
+     "name": "巧克力奶油麦芬蛋糕",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "糖",
+      "甜",
+      "蛋糕",
+      "奶油",
+      "黄油",
+      "奶油"
+     ]
+    }
+   ]
+  },
+  "SALT_CONTROL": {
+   "label": "高血压 / 血压关注",
+   "rule": "成人高血压食养指南（2023 年版）",
+   "top": [
+    {
+     "recipe_id": "1cdc2f713e15da00bf2c",
+     "name": "豆腐蔬菜蒸包",
+     "score": 1.0,
+     "matched_prefer": [
+      "蔬菜",
+      "木耳",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "3dfdaebc41f3c2914556",
+     "name": "蒸冬瓜肉卷",
+     "score": 0.9963,
+     "matched_prefer": [
+      "煮",
+      "木耳",
+      "冬瓜"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "4bd04189dfdc37c1847d",
+     "name": "素炒芹菜",
+     "score": 0.9907,
+     "matched_prefer": [
+      "芹菜",
+      "木耳"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "4a0ad1e5d3ffa32ece61",
+     "name": "什锦海鲜烩",
+     "score": 0.9758,
+     "matched_prefer": [
+      "煮",
+      "芹菜",
+      "白菜"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "86e76c5369c424d63adb",
+     "name": "清蒸鸡",
+     "score": 0.9746,
+     "matched_prefer": [
+      "清蒸",
+      "煮",
+      "木耳",
+      "西兰花"
+     ],
+     "matched_reduce": []
+    }
+   ],
+   "bottom": [
+    {
+     "recipe_id": "30930c062afbf0b36bb8",
+     "name": "培根披萨",
+     "score": 0.0,
+     "matched_prefer": [
+      "番茄"
+     ],
+     "matched_reduce": [
+      "酱",
+      "咸",
+      "培根",
+      "培根",
+      "黄油"
+     ]
+    },
+    {
+     "recipe_id": "d2fa380cfadc20b75550",
+     "name": "法式洛林咸塔",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "咸",
+      "培根",
+      "培根",
+      "黄油",
+      "奶油"
+     ]
+    },
+    {
+     "recipe_id": "e68ea519de6c79c33d3f",
+     "name": "黄桃培根披萨",
+     "score": 0.0,
+     "matched_prefer": [
+      "番茄"
+     ],
+     "matched_reduce": [
+      "酱",
+      "咸",
+      "培根",
+      "培根",
+      "黄油"
+     ]
+    }
+   ]
+  },
+  "LIPID_CONTROL": {
+   "label": "高血脂 / 血脂关注",
+   "rule": "成人高脂血症食养指南（2023 年版）",
+   "top": [
+    {
+     "recipe_id": "810f16feec7720752009",
+     "name": "味噌豆腐汤",
+     "score": 1.0,
+     "matched_prefer": [
+      "煮",
+      "豆制品",
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "7af93e51dfd38933c2ef",
+     "name": "日式味增汤",
+     "score": 0.9932,
+     "matched_prefer": [
+      "煮",
+      "豆制品",
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "c6dbfb5b3531576b055c",
+     "name": "豆腐蒸黄鱼",
+     "score": 0.9669,
+     "matched_prefer": [
+      "蒸",
+      "豆制品",
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "d466469f6428298ee8c2",
+     "name": "剁椒蒸豆腐",
+     "score": 0.9545,
+     "matched_prefer": [
+      "蒸",
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "d110094b3431c9d1286a",
+     "name": "鳕鱼豆腐汤",
+     "score": 0.9438,
+     "matched_prefer": [
+      "鱼",
+      "豆腐"
+     ],
+     "matched_reduce": []
+    }
+   ],
+   "bottom": [
+    {
+     "recipe_id": "ac57b2e655545515cd5e",
+     "name": "匈牙利炖和牛腹",
+     "score": 0.0,
+     "matched_prefer": [
+      "煮",
+      "炖"
+     ],
+     "matched_reduce": [
+      "炸",
+      "奶油",
+      "和牛",
+      "和牛",
+      "奶油"
+     ]
+    },
+    {
+     "recipe_id": "d2fa380cfadc20b75550",
+     "name": "法式洛林咸塔",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "黄油",
+      "奶油",
+      "培根",
+      "黄油",
+      "奶油"
+     ]
+    },
+    {
+     "recipe_id": "266bb3a8f884e4410657",
+     "name": "酥皮绿豆饼",
+     "score": 0.0,
+     "matched_prefer": [],
+     "matched_reduce": [
+      "酥",
+      "黄油",
+      "猪油",
+      "黄油",
+      "酥皮"
+     ]
+    }
+   ]
+  },
+  "URIC_ACID_AWARE": {
+   "label": "高尿酸 / 痛风关注",
+   "rule": "成人高尿酸血症与痛风食养指南（2024 年版）",
+   "top": [
+    {
+     "recipe_id": "9eec2a67c61fd0013406",
+     "name": "田园蔬菜汤",
+     "score": 1.0,
+     "matched_prefer": [
+      "蔬菜",
+      "萝卜",
+      "煮",
+      "番茄",
+      "黄瓜"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "f17af09eae81305a4893",
+     "name": "石锅拌饭",
+     "score": 0.9425,
+     "matched_prefer": [
+      "蛋",
+      "白菜",
+      "萝卜",
+      "蒸",
+      "黄瓜"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "f33fe9fee2186b1d69d5",
+     "name": "辣白菜焗饭",
+     "score": 0.8721,
+     "matched_prefer": [
+      "奶",
+      "白菜",
+      "萝卜"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "2ef944864708c85706ed",
+     "name": "清蒸鸡肉白菜卷",
+     "score": 0.8705,
+     "matched_prefer": [
+      "白菜",
+      "萝卜",
+      "蒸"
+     ],
+     "matched_reduce": []
+    },
+    {
+     "recipe_id": "eeabc354b616c8e50121",
+     "name": "冬瓜双豆",
+     "score": 0.8547,
+     "matched_prefer": [
+      "冬瓜",
+      "萝卜",
+      "煮"
+     ],
+     "matched_reduce": []
+    }
+   ],
+   "bottom": [
+    {
+     "recipe_id": "4a0ad1e5d3ffa32ece61",
+     "name": "什锦海鲜烩",
+     "score": 0.0,
+     "matched_prefer": [
+      "白菜",
+      "萝卜",
+      "煮"
+     ],
+     "matched_reduce": [
+      "虾",
+      "贝",
+      "海鲜",
+      "鲍鱼"
+     ]
+    },
+    {
+     "recipe_id": "3f81e5993f62a80e1b9b",
+     "name": "南瓜海鲜盅",
+     "score": 0.0,
+     "matched_prefer": [
+      "奶",
+      "煮"
+     ],
+     "matched_reduce": [
+      "虾",
+      "蟹",
+      "贝",
+      "海鲜"
+     ]
+    },
+    {
+     "recipe_id": "8a651762e4ea39f752b5",
+     "name": "南瓜奶油浓汤",
+     "score": 0.0,
+     "matched_prefer": [
+      "奶",
+      "煮"
+     ],
+     "matched_reduce": [
+      "浓汤",
+      "黄油",
+      "奶油"
+     ]
+    }
+   ]
+  }
+ }
+}

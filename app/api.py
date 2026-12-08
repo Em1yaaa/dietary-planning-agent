@@ -202,6 +202,20 @@ def recommend(request: RecommendationRequest, http_request: Request) -> dict[str
 
 @app.post("/v1/conversations/{conversation_id}/turns")
 def conversation(conversation_id: str, request: RecommendationRequest, http_request: Request) -> dict[str, Any]:
+    from app.conversation.service import REPLY_MODE as _RM
+    _RM.brief = bool(getattr(request, "brief", True))
+    # 流式端点已经要求 defer，就不要被"详细模式"改回同步生成
+    _RM.mode = "defer" if (getattr(_RM, "force_defer", False) or getattr(request, "brief", True)) else "model"
+    try:
+        result = _conversation_inner(conversation_id, request, http_request)
+    finally:
+        _RM.mode = "model"
+    if getattr(request, "brief", True) and result.get("menu"):
+        result["assistant_message"] = _brief_summary(result)
+    return result
+
+
+def _conversation_inner(conversation_id: str, request: RecommendationRequest, http_request: Request) -> dict[str, Any]:
     account = _enforce_profile_scope(http_request, request.user_id)
     profile = _planning_profile(request, account)
     # Competition fixtures and each signed-in family have independent conversation histories.
@@ -520,6 +534,21 @@ def knowledge_graph_view(
 app.add_api_route("/api/v1/recommend/single", recommend, methods=["POST"])
 
 
+def _brief_summary(result: dict[str, Any]) -> str:
+    """简洁模式：不调模型，直接按最终菜单生成一句话（快且不会口是心非）"""
+    menu = result.get("menu") or []
+    if not menu:
+        return str(result.get("assistant_message") or "")
+    names = "、".join(str(x.get("name")) for x in menu[:6])
+    mins = [int(x.get("estimated_minutes") or 0) for x in menu]
+    total = (max(mins) + (len(mins) - 1) * 3) if mins else 0
+    text = "配了 %d 道：%s，约 %d 分钟。" % (len(menu), names, total)
+    notes = (result.get("v4_gate") or {}).get("notes") or []
+    if notes:
+        text += " " + "；".join(str(n) for n in notes[:2])
+    return text
+
+
 def _sse(event: str, data: dict[str, Any]) -> str:
     return "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
 
@@ -537,35 +566,80 @@ def chat_stream(payload: RecommendationRequest, request: Request):
 
 
 def _stream_turn(run_turn, payload: RecommendationRequest):
+    """流式：先推轻量进度（step），再推菜单（meta），最后逐 token 推正文（delta）。"""
     from fastapi.responses import StreamingResponse
-    from app.conversation.service import REPLY_MODE
 
-    REPLY_MODE.mode = "defer"
-    REPLY_MODE.brief = bool(payload.brief)
-    try:
-        result = run_turn()
-    finally:
-        REPLY_MODE.mode = "model"
+    def event_stream():
+        import queue as _queue
+        import threading as _threading
+        from app.conversation.service import REPLY_MODE, PROGRESS
 
-    if os.getenv("V4_GATE", "1").strip() != "0":
+        steps: _queue.Queue = _queue.Queue()
+        box: dict = {}
+
+        def _runner() -> None:
+            # 线程局部变量必须在工作线程里设置，否则主线程设的值这里看不到
+            REPLY_MODE.mode = "defer"
+            REPLY_MODE.force_defer = True
+            REPLY_MODE.brief = bool(payload.brief)
+            PROGRESS.cb = lambda label: steps.put(label)
+            try:
+                box["result"] = run_turn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                PROGRESS.cb = None
+                REPLY_MODE.force_defer = False
+                REPLY_MODE.mode = "model"
+        worker = _threading.Thread(target=_runner, daemon=True)
+        worker.start()
         try:
-            from app.v4_gate import apply_gate
-            profile = profiles.get(str(payload.user_id)) or (payload.profile or {})
-            if profile:
-                result = apply_gate(profile, payload.query, result, repository)
-        except Exception:
+            while worker.is_alive() or not steps.empty():
+                try:
+                    label = steps.get(timeout=0.12)
+                except _queue.Empty:
+                    continue
+                yield _sse("step", {"label": label})
+            worker.join(timeout=1)
+        finally:
             pass
 
-    ctx = result.pop("_reply_context", None)
-    notes = (result.get("v4_gate") or {}).get("notes") or []
-    safe_text = str(result.get("assistant_message") or "")
-    menu = result.get("menu") or []
+        if "error" in box:
+            yield _sse("error", {"message": str(box["error"])})
+            return
+        result = box.get("result") or {}
 
-    def stream():
+        if os.getenv("V4_GATE", "1").strip() != "0":
+            try:
+                from app.v4_gate import apply_gate
+                profile = profiles.get(str(payload.user_id)) or (payload.profile or {})
+                if profile:
+                    result = apply_gate(profile, payload.query, result, repository)
+            except Exception:
+                pass
+        if payload.brief and result.get("menu"):
+            result["assistant_message"] = _brief_summary(result)
+
+        ctx = result.pop("_reply_context", None)
+        notes = (result.get("v4_gate") or {}).get("notes") or []
+        safe_text = str(result.get("assistant_message") or "")
+        menu = result.get("menu") or []
         yield _sse("meta", {"menu": menu, "notes": notes, "turn_id": result.get("turn_id"),
                             "v4_gate": result.get("v4_gate")})
+
+        if payload.brief and menu:
+            text = _brief_summary(result)
+            for i in range(0, len(text), 8):
+                yield _sse("delta", {"t": text[i:i + 8]})
+                time.sleep(0.02)
+            merged = dict(result)
+            merged["assistant_message"] = text
+            merged.pop("_reply_context", None)
+            yield _sse("done", {"message": text, "response": merged})
+            return
+
         provider = getattr(conversation_service, "semantic_provider", None)
-        produced = []
+        produced: list[str] = []
         if ctx and provider is not None and hasattr(provider, "generate_reply_stream"):
             try:
                 for token in provider.generate_reply_stream(ctx, brief=bool(payload.brief)):
@@ -583,15 +657,20 @@ def _stream_turn(run_turn, payload: RecommendationRequest):
         merged.pop("_reply_context", None)
         yield _sse("done", {"message": text, "response": merged})
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
+    return StreamingResponse(event_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/v1/chat")
 def chat(payload: RecommendationRequest, request: Request) -> dict[str, Any]:
     from app.conversation.service import REPLY_MODE
-    REPLY_MODE.brief = bool(payload.brief)     # 非流式路径也要遵守详略
-    result = conversation(payload.user_id, payload, request)
+    REPLY_MODE.brief = bool(payload.brief)
+    # 简洁模式不调模型写话术：省 1.1s，且保证话术与最终菜单一致
+    REPLY_MODE.mode = "defer" if payload.brief else "model"
+    try:
+        result = conversation(payload.user_id, payload, request)
+    finally:
+        REPLY_MODE.mode = "model"
     # V4 出口终检：过敏/忌口/菜数/汤/总时长在返回前再硬卡一次（V4_GATE=0 可关闭）
     if os.getenv("V4_GATE", "1").strip() != "0":
         try:
@@ -602,6 +681,18 @@ def chat(payload: RecommendationRequest, request: Request) -> dict[str, Any]:
         except Exception:
             import logging
             logging.getLogger(__name__).warning("v4_gate failed; returning raw response", exc_info=True)
+    if payload.brief and result.get("menu"):
+        result["assistant_message"] = _brief_summary(result)
+    # 冲突结构化 + 落库：以前只写在话术里，系统自己记不住
+    try:
+        from app import v4_conflicts
+        _conflicts = v4_conflicts.detect(payload.query, result)
+        if _conflicts:
+            result["conflicts"] = _conflicts
+            v4_conflicts.record(result.get("conversation_id") or payload.user_id,
+                                payload.user_id, result.get("turn_id"), _conflicts)
+    except Exception:
+        pass
     return result
 
 

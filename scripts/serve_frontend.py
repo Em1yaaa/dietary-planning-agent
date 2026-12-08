@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 class SpaRequestHandler(SimpleHTTPRequestHandler):
     """Serve the Vite production build and fall back to index.html for app routes."""
 
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".webp": "image/webp"}
     backend_host = "127.0.0.1"
     backend_port = 8000
 

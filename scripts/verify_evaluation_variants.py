@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:5173")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--userid", default="13")
+    parser.add_argument("--output", default="evaluation/reports/competition-live-variants.json")
     parser.add_argument("--recheck-existing", action="store_true", help="Recheck saved real responses without spending model quota")
     args = parser.parse_args()
     load_local_env()
@@ -100,7 +101,7 @@ def main():
         print(category, result.get("status"), row["elapsed_ms"], flush=True)
         return row
 
-    target = ROOT / "evaluation/reports/competition-live-variants.json"
+    target = ROOT / args.output
     if args.recheck_existing:
         saved = json.loads(target.read_text(encoding="utf-8"))["turns"]
         rows = [call((row["category"], row["query"]), row) for row in saved]
