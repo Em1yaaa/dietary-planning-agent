@@ -35,8 +35,6 @@ configured_cors = [value.strip() for value in os.getenv("CORS_ORIGINS", "").spli
 allowed_origins = list(dict.fromkeys([
     "http://localhost:5173",
     "http://127.0.0.1:5173",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5173",
     *configured_cors,
 ]))
 configured_origin_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip()

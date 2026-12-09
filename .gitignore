@@ -32,8 +32,10 @@ output/
 data/processed/
 data/indexes/
 data/health_reports/
-data/*.db
+data/*.db*
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite3
 
 # ---------- 大型压缩包与安装包 ----------
